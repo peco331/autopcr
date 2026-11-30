@@ -17,7 +17,17 @@ import numpy as np
 from dataclasses_json import dataclass_json
 
 from ..constants import CACHE_DIR, DATA_DIR
-from ..mzq.mzq import UnitDTO, instance as mzq_server, simulation_trace_id
+from ..mzq.mzq import (
+    UnitDTO,
+    instance as mzq_server,
+    instance_jp as mzq_server_jp,
+    simulation_trace_id,
+)
+from ..util.jp_support import (
+    jp_progression_kwargs,
+    resolve_unit_name,
+    sort_units_with_jp_fallback,
+)
 from ..util.logger import instance as logging
 from .onnx_model_manager import JJCModelManager
 from .simulation_config import progression_kwargs
@@ -27,6 +37,7 @@ from .timing import current_trace_id, log_stage, timed_suggestion
 AUTOPCR_CACHE_DIR = Path(CACHE_DIR).expanduser().resolve()
 JJC_CACHE_DIR = AUTOPCR_CACHE_DIR / "jjc_server"
 JJC_RECORD_DATABASE = JJC_CACHE_DIR / "jjc_record.sqlite3"
+JJC_JP_RECORD_DATABASE = JJC_CACHE_DIR / "jjc_record_jp.sqlite3"
 JJC_MODEL_DIR = Path(DATA_DIR).expanduser().resolve() / "jjc"
 TRANSFORMER_CHECKPOINT = JJC_MODEL_DIR / "generator.onnx"
 CRITIC_CHECKPOINT = JJC_MODEL_DIR / "critic.onnx"
@@ -99,11 +110,16 @@ class JJCRecord:
         ]
         return not self.results
 
-    def description(self, include_attack: bool = True, include_defend: bool = True) -> str:
-        from ..db.database import db
-
+    def description(
+        self,
+        include_attack: bool = True,
+        include_defend: bool = True,
+        *,
+        prefer_jp: bool = False,
+    ) -> str:
         def names(units: Sequence[int]) -> str:
-            return " ".join(db.get_unit_name(uid) for uid in db.deck_sort_unit(units))
+            ordered = sort_units_with_jp_fallback(units, prefer_jp=prefer_jp)
+            return " ".join(resolve_unit_name(uid, prefer_jp=prefer_jp) for uid in ordered)
 
         grouped = {status: [] for status in eJJCStatus}
         for result in self.results:
@@ -293,14 +309,12 @@ class PJJCMatrixResult:
         )
 
 
-def format_team_name(team: Sequence[int]) -> str:
+def format_team_name(team: Sequence[int], *, prefer_jp: bool = False) -> str:
     """Format a team for Bot/text presentation without coupling it to storage."""
-    from ..db.database import db
-
-    return " ".join(db.get_unit_name(uid) for uid in team)
+    return " ".join(resolve_unit_name(uid, prefer_jp=prefer_jp) for uid in team)
 
 
-def format_matrix_text(result: JJCMatrixResult) -> str:
+def format_matrix_text(result: JJCMatrixResult, *, prefer_jp: bool = False) -> str:
     """Render a JJC matrix as plain text for Bot and diagnostic callers."""
     lines = [" | ".join(["攻\\防", *[f"D{i + 1}" for i in range(len(result.defends))]])]
     for index, row in enumerate(result.matrix):
@@ -314,16 +328,22 @@ def format_matrix_text(result: JJCMatrixResult) -> str:
         )
     lines.extend(["", "防守队伍："])
     for index, defend in enumerate(result.defends, 1):
-        lines.append(f"D{index}: {format_team_name([unit.unitId for unit in defend])}")
+        lines.append(
+            f"D{index}: {format_team_name([unit.unitId for unit in defend], prefer_jp=prefer_jp)}"
+        )
     lines.extend(["", "进攻队伍："])
     for index, attack in enumerate(result.attacks, 1):
-        lines.append(f"A{index}: {format_team_name([unit.unitId for unit in attack])}")
+        lines.append(
+            f"A{index}: {format_team_name([unit.unitId for unit in attack], prefer_jp=prefer_jp)}"
+        )
     return "\n".join(lines)
 
 
 def format_pjjc_blind_groups_text(
     result: PJJCMatrixResult,
     limit: int = 8,
+    *,
+    prefer_jp: bool = False,
 ) -> str:
     """Render PJJC blind-attack groups as plain text."""
     lines: List[str] = []
@@ -334,7 +354,7 @@ def format_pjjc_blind_groups_text(
         )
         for team_index, attack in enumerate(group, 1):
             lines.append(
-                f"  A{team_index}: {format_team_name([unit.unitId for unit in attack])}"
+                f"  A{team_index}: {format_team_name([unit.unitId for unit in attack], prefer_jp=prefer_jp)}"
             )
     return "\n".join(lines)
 
@@ -383,17 +403,26 @@ class JJCRecordManager:
         transformer_checkpoint: str | Path = TRANSFORMER_CHECKPOINT,
         critic_checkpoint: str | Path = CRITIC_CHECKPOINT,
         device: str = "auto",
+        *,
+        simulator=None,
+        progression_provider=None,
+        prefer_jp: bool = False,
+        model_manager: Optional[JJCModelManager] = None,
+        model_inference_lock: Optional[Lock] = None,
     ) -> None:
         resolved = Path(db_path or JJC_RECORD_DATABASE).expanduser().resolve()
         resolved.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = str(resolved)
-        self.model_manager = JJCModelManager(
+        self._simulator = simulator or mzq_server
+        self._progression_provider = progression_provider or progression_kwargs
+        self.prefer_jp = bool(prefer_jp)
+        self.model_manager = model_manager or JJCModelManager(
             transformer_checkpoint,
             critic_checkpoint,
             device,
         )
         self._lock = asyncio.Lock()
-        self._model_inference_lock = Lock()
+        self._model_inference_lock = model_inference_lock or Lock()
         self._team_id_cache: Dict[tuple[int, ...], int] = {}
         self._team_units_cache: Dict[int, tuple[int, ...]] = {}
         self._historical_suggestion_cache: Dict[
@@ -404,10 +433,11 @@ class JJCRecordManager:
         self._suggestion_build_locks: Dict[tuple[int, ...], asyncio.Lock] = {}
         self.conn = self._open_connection(setup_wal=True)
         self._init_db()
-        state = self.model_state()
-        transformer_path, critic_path = self._active_checkpoint_paths(state)
-        self.model_manager.set_checkpoints(transformer_path, critic_path)
-        self._store_active_checkpoint_references(transformer_path, critic_path)
+        if model_manager is None:
+            state = self.model_state()
+            transformer_path, critic_path = self._active_checkpoint_paths(state)
+            self.model_manager.set_checkpoints(transformer_path, critic_path)
+            self._store_active_checkpoint_references(transformer_path, critic_path)
 
     def close(self) -> None:
         self.conn.close()
@@ -1433,8 +1463,6 @@ class JJCRecordManager:
             ),
             reverse=True,
         )
-        from ..db.database import db
-
         header = next(
             (
                 record.results[-1]
@@ -1445,11 +1473,17 @@ class JJCRecordManager:
         )
         return JJCMatrixResult(
             attacks=[
-                [unit_info.get(int(uid), UnitDTO(unitId=uid)) for uid in db.deck_sort_unit(attack)]
+                [
+                    unit_info.get(int(uid), UnitDTO(unitId=uid))
+                    for uid in sort_units_with_jp_fallback(attack, prefer_jp=self.prefer_jp)
+                ]
                 for attack in attacks
             ],
             defends=[
-                [unit_info.get(int(uid), UnitDTO(unitId=uid)) for uid in db.deck_sort_unit(defend)]
+                [
+                    unit_info.get(int(uid), UnitDTO(unitId=uid))
+                    for uid in sort_units_with_jp_fallback(defend, prefer_jp=self.prefer_jp)
+                ]
                 for defend in defends
             ],
             matrix=[
@@ -1633,7 +1667,7 @@ class JJCRecordManager:
         remaining = int(repeat_count) - len(results)
         if remaining <= 0:
             return results
-        raw = await mzq_server.simulate_battle(
+        raw = await self._simulator.simulate_battle(
             player_ids=player_ids,
             enemy_ids=enemy_ids,
             guild_enemy_units=[],
@@ -1645,7 +1679,7 @@ class JJCRecordManager:
             is_seman_mode=False,
             is_guild_battle=False,
             repeat_count=remaining,
-            **progression_kwargs(),
+            **self._progression_provider(),
         )
         if not raw.Success:
             raise RuntimeError(raw.Message or "战斗模拟失败")
@@ -1684,16 +1718,16 @@ class JJCRecordManager:
         endpoint = str(simulator_url).rstrip("/")
         if not endpoint.endswith("/simulate"):
             endpoint += "/simulate"
-        mzq_server.url = endpoint[: -len("/simulate")]
-        mzq_server.simulate_url = endpoint
+        self._simulator.url = endpoint[: -len("/simulate")]
+        self._simulator.simulate_url = endpoint
         if batch_size is not None:
-            mzq_server.batch_size = max(1, int(batch_size))
+            self._simulator.batch_size = max(1, int(batch_size))
         if timeout is not None:
-            mzq_server.request_timeout = max(1, int(timeout))
+            self._simulator.request_timeout = max(1, int(timeout))
         return endpoint
 
     async def close_simulator(self) -> None:
-        await mzq_server.close()
+        await self._simulator.close()
 
     def model_state(self) -> ModelState:
         row = self.conn.execute("SELECT * FROM jjc_state WHERE singleton=1").fetchone()
@@ -1731,3 +1765,11 @@ class JJCRecordManager:
 
 
 instance = JJCRecordManager()
+instance_jp = JJCRecordManager(
+    db_path=JJC_JP_RECORD_DATABASE,
+    simulator=mzq_server_jp,
+    progression_provider=jp_progression_kwargs,
+    prefer_jp=True,
+    model_manager=instance.model_manager,
+    model_inference_lock=instance._model_inference_lock,
+)

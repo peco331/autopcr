@@ -14,6 +14,7 @@ from pydantic import Field
 
 from ..model.modelbase import BaseModel
 from ..util import aiorequests
+from ..util.jp_support import get_shared_mzq_lock, sort_units_with_jp_fallback
 from ..util.logger import instance as perf_logging, instance as logging
 from .models import UnitData as UnitDTO, GuildRandomData as GuildBattleSettingData
 
@@ -409,14 +410,15 @@ class MzqServer:
                     self.simulate_url,
                     payload_json,
                 )
-            t0 = time.perf_counter()
-            response = await aiorequests.post(self.simulate_url, json=payload, timeout=self.request_timeout)
-            post_ms = (time.perf_counter() - t0) * 1000
-            response_status = response.status_code
+            async with get_shared_mzq_lock():
+                t0 = time.perf_counter()
+                response = await aiorequests.post(self.simulate_url, json=payload, timeout=self.request_timeout)
+                post_ms = (time.perf_counter() - t0) * 1000
+                response_status = response.status_code
 
-            t1 = time.perf_counter()
-            response_text = await response.text
-            text_ms = (time.perf_counter() - t1) * 1000
+                t1 = time.perf_counter()
+                response_text = await response.text
+                text_ms = (time.perf_counter() - t1) * 1000
             if self.debug_mode:
                 logging.info(
                     "[MZQ DEBUG] <- exchange_id=%s %s status=%s body=%s",
@@ -717,9 +719,9 @@ class MzqServer:
         if is_guild_battle:
             raise NotImplementedError("Guild battle caching not implemented yet.")
         else:
-            from ..db.database import db
-            player_ids = db.deck_sort_unit(player_ids)
-            enemy_ids = db.deck_sort_unit(enemy_ids)
+            prefer_jp = self is instance_jp
+            player_ids = sort_units_with_jp_fallback(player_ids, prefer_jp=prefer_jp)
+            enemy_ids = sort_units_with_jp_fallback(enemy_ids, prefer_jp=prefer_jp)
 
             player_units = [UnitDTO(unitId=uid) for uid in player_ids]
             enemy_units = [UnitDTO(unitId=uid) for uid in enemy_ids]
@@ -755,3 +757,4 @@ class MzqServer:
             )
 
 instance = MzqServer()
+instance_jp = MzqServer()

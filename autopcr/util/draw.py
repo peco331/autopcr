@@ -6,6 +6,7 @@ from PIL import Image, ImageFont, ImageDraw
 
 from ..constants import CACHE_DIR, DATA_DIR
 from .draw_table import grid2img, json2img
+from .jp_support import jp_get_role_talent, resolve_ex_equip_name, resolve_unit_name
 
 if TYPE_CHECKING:
     from ..mzq.mzq import UnitDTO
@@ -45,6 +46,12 @@ def resolve_unit_role_talent_ids(unit_id: int) -> Tuple[int, int]:
                 break
     except Exception:
         pass
+    if role_id <= 0 or talent_id <= 0:
+        jp_role, jp_talent = jp_get_role_talent(unit_id)
+        if role_id <= 0:
+            role_id = jp_role
+        if talent_id <= 0:
+            talent_id = jp_talent
     return role_id, talent_id
 
 
@@ -249,11 +256,7 @@ class Drawer():
                 im.paste(u_img, (x, y))
             else:
                 # Fallback: Draw Name
-                try:
-                    from ..db.database import db
-                    unit_name = db.get_unit_name(uid)
-                except Exception:
-                    unit_name = f"未知角色({uid})"
+                unit_name = resolve_unit_name(uid)
                 unit_name = f"{rarity}★" + unit_name if rarity and rarity > 0 else unit_name
                 draw.rectangle([x, y, x + icon_size, y + icon_size], outline=colors['rowline'], fill=colors['bg'])
 
@@ -321,11 +324,7 @@ class Drawer():
                     # Fallback: Draw a colored square
                     draw.rectangle([x + positions[i], y + icon_size + 2, x + positions[i] + ex_size, y + icon_size + 2 + ex_size], outline=colors['rowline'], fill=colors['bg'])
 
-                    try:
-                        from ..db.database import db
-                        ex_equip_name = db.get_ex_equip_name(ex_id)
-                    except Exception:
-                        ex_equip_name = str(ex_id)
+                    ex_equip_name = resolve_ex_equip_name(ex_id)
                     f_size = 10
                     f = ImageFont.truetype(self.font_path, f_size)
                     # Shrink font until it fits
