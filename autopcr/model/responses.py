@@ -2,7 +2,7 @@ from typing import List, Dict
 from .modelbase import ResponseBase
 from .common import *
 from .enums import *
-from .pydantic_compat import Field
+from pydantic import Field
 
 class AcceptAgreementResponse(ResponseBase):
     pass
@@ -977,7 +977,7 @@ class HatsuneSpecialBattleStartResponse(ResponseBase):
     hit_treasure_nums: List[int] = None
     hit_treasure_list: List[EventHitTreasureInfo] = None
 class HatsuneTopResponse(ResponseBase):
-    event_status: List[HatsuneEventStatus] = None
+    event_status: HatsuneEventStatus = None
     additional_stories: List[HatsuneEventStoryState] = None
     boss_ticket_info: InventoryInfo = None
     event_decks: List[DeckData] = None

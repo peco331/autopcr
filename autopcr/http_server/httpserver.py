@@ -590,7 +590,7 @@ data: {ret}\n\n'''
         @self.web.route("/", defaults={"path": ""})
         @self.web.route("/<path:path>")
         async def index(path):
-            if os.path.exists(os.path.join(str(self.web.static_folder), path)):
+            if path and os.path.isfile(os.path.join(str(self.web.static_folder), path)):
                 return await send_from_directory(str(self.web.static_folder), path, mimetype=("text/javascript" if path.endswith(".js") else None))
             else:
                 # index.html 是前端唯一无内容哈希的入口。Quart 默认 SEND_FILE_MAX_AGE_DEFAULT=12h 会把它缓存住：
