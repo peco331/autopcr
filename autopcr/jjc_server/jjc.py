@@ -1687,7 +1687,7 @@ class JJCRecordManager:
         repeat_count: int = 10,
         use_cache: bool = False,
     ) -> List[JJCRecord]:
-        return await asyncio.gather(
+        raw_results = await asyncio.gather(
             *[
                 self.simulate_battle_multiple(
                     player_ids,
@@ -1697,8 +1697,23 @@ class JJCRecordManager:
                     repeat_count,
                 )
                 for player_ids in player_ids_list
-            ]
+            ],
+            return_exceptions=True,
         )
+        records: List[JJCRecord] = []
+        first_error: BaseException | None = None
+        for player_ids, item in zip(player_ids_list, raw_results):
+            if isinstance(item, BaseException):
+                if first_error is None:
+                    first_error = item
+                logging.warning(
+                    f"Skipping failed battle simulation for {player_ids} vs {enemy_ids}: {item}"
+                )
+                continue
+            records.append(item)
+        if not records and first_error is not None:
+            raise first_error
+        return records
 
     async def simulate_battle_multiple(
         self,
