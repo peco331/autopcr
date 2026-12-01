@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 import threading
@@ -10,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from ..constants import CACHE_DIR
 from ..util.logger import instance as logging
 from ..util.pcr_data import CHARA_NICKNAME
 
@@ -46,6 +48,7 @@ class _JpSnapshot:
     role_mastery: Dict[int, Tuple[int, int]]
     unit_names: Dict[int, str]
     search_widths: Dict[int, int]
+    atk_types: Dict[int, int]
     unlocked_units: Set[int]
     role_talent: Dict[int, Tuple[int, int]]
     ex_equip_names: Dict[int, str]
@@ -55,6 +58,9 @@ _SNAPSHOT_LOCK = threading.Lock()
 _CACHED_SNAPSHOT: Optional[_JpSnapshot] = None
 _LAST_CHECK_TS = 0.0
 _CHECK_INTERVAL_SECONDS = 5.0
+JP_SEED_TEAMS_PATH = Path(CACHE_DIR).expanduser().resolve() / "jjc_server" / "jp_seed_teams.json"
+_SEED_LOCK = threading.Lock()
+_CACHED_SEEDS: Optional[Tuple[int, List[Tuple[int, ...]]]] = None
 
 
 def get_shared_mzq_lock() -> asyncio.Lock:
@@ -86,6 +92,7 @@ def _default_snapshot() -> _JpSnapshot:
         role_mastery={**DEFAULT_JP_ROLE_MASTERY, 99999: (10, 5)},
         unit_names={},
         search_widths={},
+        atk_types={},
         unlocked_units=set(),
         role_talent={},
         ex_equip_names={},
@@ -161,12 +168,14 @@ def _read_jp_snapshot(db_path: Path, mtime_ns: int) -> _JpSnapshot:
 
         unit_names: Dict[int, str] = {}
         search_widths: Dict[int, int] = {}
-        for uid, uname, width in cur.execute(
-            "SELECT unit_id, unit_name, search_area_width FROM unit_data WHERE unit_id BETWEEN 100000 AND 199999"
+        atk_types: Dict[int, int] = {}
+        for uid, uname, width, atk_type in cur.execute(
+            "SELECT unit_id, unit_name, search_area_width, atk_type FROM unit_data WHERE unit_id BETWEEN 100000 AND 199999"
         ):
             uid_i = int(uid)
             unit_names[uid_i] = str(uname or uid_i)
             search_widths[uid_i] = int(width or 9999)
+            atk_types[uid_i] = int(atk_type or 0)
 
         unlocked_units = {
             int(r[0])
@@ -206,6 +215,7 @@ def _read_jp_snapshot(db_path: Path, mtime_ns: int) -> _JpSnapshot:
             role_mastery=role_mastery,
             unit_names=unit_names,
             search_widths=search_widths,
+            atk_types=atk_types,
             unlocked_units=unlocked_units,
             role_talent=role_talent,
             ex_equip_names=ex_equip_names,
@@ -363,3 +373,140 @@ def sort_units_with_jp_fallback(units: Sequence[int], *, prefer_jp: bool = False
         return 9999
 
     return sorted(list(units), key=width_key)
+
+
+_CN_ONLY_SIX_DIGIT = {170101, 170201}
+
+
+def build_jp_proxy_defenses(
+    opponent: Sequence[int],
+    vocab_ids: Set[int],
+    max_variants: int = 2,
+) -> Tuple[List[Tuple[int, ...]], Dict[int, int]]:
+    """Replace out-of-vocab JP units with closest in-vocab JP stand-ins by role/atk/position."""
+    opp6 = tuple(sorted(_to_six_digit(uid) for uid in opponent))
+    missing = [uid for uid in opp6 if uid not in vocab_ids]
+    if not missing:
+        return [opp6], {}
+
+    snap = _snapshot()
+    pool = [
+        uid
+        for uid in vocab_ids
+        if uid not in opp6
+        and uid not in _CN_ONLY_SIX_DIGIT
+        and (not snap.unlocked_units or uid in snap.unlocked_units)
+    ]
+    if len(pool) < len(missing):
+        return [], {}
+
+    def ranked_proxies(target: int) -> List[int]:
+        t_width = snap.search_widths.get(target, 500)
+        t_atk = snap.atk_types.get(target, 0)
+        t_role = snap.role_talent.get(target, (0, 0))[0]
+
+        def score(cand: int) -> Tuple[int, int]:
+            c_width = snap.search_widths.get(cand, 500)
+            c_atk = snap.atk_types.get(cand, 0)
+            c_role = snap.role_talent.get(cand, (0, 0))[0]
+            penalty = (
+                (0 if t_role and c_role == t_role else 1000)
+                + (0 if t_atk and c_atk == t_atk else 300)
+                + abs(c_width - t_width)
+            )
+            return (penalty, -cand)
+
+        return sorted(pool, key=score)
+
+    ranked_by_missing = {m: ranked_proxies(m) for m in missing}
+    used: Set[int] = set(opp6)
+    primary_map: Dict[int, int] = {}
+    for m in missing:
+        choice = next((c for c in ranked_by_missing[m] if c not in used), None)
+        if choice is None:
+            return [], {}
+        primary_map[m] = choice
+        used.add(choice)
+
+    variants: List[Tuple[int, ...]] = [
+        tuple(sorted(primary_map.get(uid, uid) for uid in opp6))
+    ]
+    if max_variants >= 2 and len(missing) == 1:
+        m = missing[0]
+        alt = next(
+            (c for c in ranked_by_missing[m] if c not in opp6 and c != primary_map[m]),
+            None,
+        )
+        if alt is not None:
+            variants.append(tuple(sorted(alt if uid == m else uid for uid in opp6)))
+    return variants, primary_map
+
+
+def load_jp_seed_teams(path: Optional[Path] = None) -> List[Tuple[int, ...]]:
+    """Load editable JP attack seed teams (supports unit IDs or nicknames)."""
+    global _CACHED_SEEDS
+    target = path or JP_SEED_TEAMS_PATH
+    if not target.is_file():
+        return []
+    mtime_ns = target.stat().st_mtime_ns
+    with _SEED_LOCK:
+        if path is None and _CACHED_SEEDS is not None and _CACHED_SEEDS[0] == mtime_ns:
+            return list(_CACHED_SEEDS[1])
+
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logging.warning(f"读取日服种子进攻池失败 {target}: {exc}")
+        return []
+
+    entries = raw.get("teams", []) if isinstance(raw, dict) else raw
+    if not isinstance(entries, list):
+        return []
+
+    from .roster import roster
+
+    parsed: List[Tuple[int, ...]] = []
+    for entry in entries:
+        unit_ids: List[int] = []
+        if isinstance(entry, str):
+            ids, unk = roster.parse_team(entry)
+            if unk:
+                continue
+            unit_ids = ids
+        elif isinstance(entry, list):
+            ok = True
+            for item in entry:
+                if isinstance(item, int):
+                    unit_ids.append(item)
+                elif isinstance(item, str):
+                    if item.strip().isdigit():
+                        unit_ids.append(int(item.strip()))
+                    else:
+                        ids, unk = roster.parse_team(item)
+                        if unk or len(ids) != 1:
+                            ok = False
+                            break
+                        unit_ids.append(ids[0])
+                else:
+                    ok = False
+                    break
+            if not ok:
+                continue
+        else:
+            continue
+
+        mapped = [
+            _to_six_digit(canonicalize_jp_unit_id(uid))
+            for uid in unit_ids
+        ]
+        if len(mapped) != 5 or len(set(mapped)) != 5:
+            continue
+        if not all(is_jp_playable_unit(uid) for uid in mapped):
+            continue
+        parsed.append(tuple(sorted(mapped)))
+
+    deduped = list(dict.fromkeys(parsed))
+    if path is None:
+        with _SEED_LOCK:
+            _CACHED_SEEDS = (mtime_ns, deduped)
+    return list(deduped)

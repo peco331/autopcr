@@ -24,7 +24,9 @@ from ..mzq.mzq import (
     simulation_trace_id,
 )
 from ..util.jp_support import (
+    build_jp_proxy_defenses,
     jp_progression_kwargs,
+    load_jp_seed_teams,
     resolve_unit_name,
     sort_units_with_jp_fallback,
 )
@@ -70,6 +72,7 @@ SUGGESTION_TRANSFORMER_RECALL = 256
 SUGGESTION_HOT_TEAM_LIMIT = 10
 SUGGESTION_REPEAT_COUNT = 10
 SUGGESTION_MIN_WINS = 8
+JP_FALLBACK_CANDIDATE_LIMIT = 32
 
 
 class eJJCStatus(enum.IntEnum):
@@ -1138,6 +1141,17 @@ class JJCRecordManager:
         log_stage("hot_teams", started, defense=defense_key, count=len(hot))
         return await asyncio.to_thread(self._recall_and_rank, opponent, exact, hot)
 
+    def uses_jp_fallback(self, defend: Sequence[int]) -> bool:
+        """Return True when JP defense requires proxy/seed fallback outside ONNX vocab."""
+        if not self.prefer_jp:
+            return False
+        opponent = self._canonical_team(defend)
+        with self._model_inference_lock:
+            return not (
+                self.model_manager.load_if_available()
+                and self.model_manager.supports_team(opponent)
+            )
+
     def _recall_and_rank(
         self,
         opponent: tuple[int, ...],
@@ -1152,10 +1166,68 @@ class JJCRecordManager:
             non_exact = [tuple(item.team) for item in hot]
             started = time.perf_counter()
             model_loaded = self.model_manager.load_if_available()
-            if model_loaded and not self.model_manager.supports_team(opponent):
-                model_loaded = False
-            log_stage("model_load", started, defense=defense_key, available=int(model_loaded))
-            if model_loaded:
+            opponent_supported = model_loaded and self.model_manager.supports_team(opponent)
+            log_stage("model_load", started, defense=defense_key, available=int(opponent_supported))
+
+            if not self.prefer_jp:
+                if opponent_supported:
+                    started = time.perf_counter()
+                    generated = self.model_manager.recall(
+                        opponent,
+                        "fast_attack",
+                        candidate_count=SUGGESTION_TRANSFORMER_RECALL,
+                        generation_batch_size=64,
+                    )
+                    log_stage("model_recall", started, defense=defense_key, count=len(generated))
+                    non_exact.extend(tuple(team) for team in generated)
+                else:
+                    non_exact = []
+
+                started = time.perf_counter()
+                normalized_non_exact: List[tuple[int, ...]] = []
+                for team in non_exact:
+                    try:
+                        candidate = self._canonical_team(team)
+                    except (TypeError, ValueError):
+                        continue
+                    if candidate not in exact_set and self.model_manager.supports_team(candidate):
+                        normalized_non_exact.append(candidate)
+                distinct = list(dict.fromkeys(normalized_non_exact))
+                log_stage("candidate_normalize", started, defense=defense_key, count=len(distinct))
+                if distinct and opponent_supported:
+                    started = time.perf_counter()
+                    _probabilities, scores = self.model_manager.rank(
+                        distinct,
+                        opponent,
+                        "fast_attack",
+                    )
+                    order = np.argsort(-np.asarray(scores)).tolist()
+                    distinct = [distinct[index] for index in order]
+                    log_stage("critic_rank", started, defense=defense_key, count=len(distinct))
+
+                started = time.perf_counter()
+                candidates = list(
+                    dict.fromkeys([*exact, *distinct[:SUGGESTION_CRITIC_LIMIT]])
+                )[:DEFAULT_SUGGESTION_LIMIT]
+                log_stage("candidate_pool", started, defense=defense_key, count=len(candidates))
+                return [list(team) for team in candidates]
+
+            # JP path: keep hot + seed teams even when they contain post-CN units,
+            # and fall back to position/role proxy recall when opponent has out-of-vocab units.
+            jp_priority_raw = [*non_exact, *load_jp_seed_teams()]
+            jp_priority: List[tuple[int, ...]] = []
+            for team in jp_priority_raw:
+                try:
+                    candidate = self._canonical_team(team)
+                except (TypeError, ValueError):
+                    continue
+                if candidate not in exact_set:
+                    jp_priority.append(candidate)
+            jp_priority = list(dict.fromkeys(jp_priority))
+
+            recalled_in_vocab: List[tuple[int, ...]] = []
+            rank_target = opponent
+            if opponent_supported:
                 started = time.perf_counter()
                 generated = self.model_manager.recall(
                     opponent,
@@ -1164,36 +1236,59 @@ class JJCRecordManager:
                     generation_batch_size=64,
                 )
                 log_stage("model_recall", started, defense=defense_key, count=len(generated))
-                non_exact.extend(tuple(team) for team in generated)
-            else:
-                non_exact = []
+                for team in generated:
+                    try:
+                        candidate = self._canonical_team(team)
+                    except (TypeError, ValueError):
+                        continue
+                    if candidate not in exact_set and self.model_manager.supports_team(candidate):
+                        recalled_in_vocab.append(candidate)
+            elif model_loaded and self.model_manager.vocabulary is not None:
+                proxy_defenses, _ = build_jp_proxy_defenses(
+                    opponent,
+                    set(self.model_manager.vocabulary.unit_ids),
+                    max_variants=2,
+                )
+                if proxy_defenses:
+                    rank_target = proxy_defenses[0]
+                    started = time.perf_counter()
+                    for proxy_def in proxy_defenses:
+                        generated = self.model_manager.recall(
+                            proxy_def,
+                            "fast_attack",
+                            candidate_count=128,
+                            generation_batch_size=64,
+                        )
+                        for team in generated:
+                            try:
+                                candidate = self._canonical_team(team)
+                            except (TypeError, ValueError):
+                                continue
+                            if candidate not in exact_set and self.model_manager.supports_team(candidate):
+                                recalled_in_vocab.append(candidate)
+                    log_stage(
+                        "jp_proxy_recall",
+                        started,
+                        defense=defense_key,
+                        proxies=len(proxy_defenses),
+                        count=len(recalled_in_vocab),
+                    )
 
-            started = time.perf_counter()
-            normalized_non_exact: List[tuple[int, ...]] = []
-            for team in non_exact:
-                try:
-                    candidate = self._canonical_team(team)
-                except (TypeError, ValueError):
-                    continue
-                if candidate not in exact_set and self.model_manager.supports_team(candidate):
-                    normalized_non_exact.append(candidate)
-            distinct = list(dict.fromkeys(normalized_non_exact))
-            log_stage("candidate_normalize", started, defense=defense_key, count=len(distinct))
-            if distinct and model_loaded:
+            recalled_in_vocab = list(dict.fromkeys(recalled_in_vocab))
+            if recalled_in_vocab and model_loaded and self.model_manager.supports_team(rank_target):
                 started = time.perf_counter()
                 _probabilities, scores = self.model_manager.rank(
-                    distinct,
-                    opponent,
+                    recalled_in_vocab,
+                    rank_target,
                     "fast_attack",
                 )
                 order = np.argsort(-np.asarray(scores)).tolist()
-                distinct = [distinct[index] for index in order]
-                log_stage("critic_rank", started, defense=defense_key, count=len(distinct))
+                recalled_in_vocab = [recalled_in_vocab[index] for index in order]
+                log_stage("critic_rank", started, defense=defense_key, count=len(recalled_in_vocab))
 
+            limit = DEFAULT_SUGGESTION_LIMIT if opponent_supported else JP_FALLBACK_CANDIDATE_LIMIT
             started = time.perf_counter()
-            candidates = list(
-                dict.fromkeys([*exact, *distinct[:SUGGESTION_CRITIC_LIMIT]])
-            )[:DEFAULT_SUGGESTION_LIMIT]
+            candidates = list(dict.fromkeys([*exact, *jp_priority, *recalled_in_vocab]))[:limit]
             log_stage("candidate_pool", started, defense=defense_key, count=len(candidates))
             return [list(team) for team in candidates]
 

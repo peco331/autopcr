@@ -38,7 +38,9 @@ jjc_server.configure_simulator(
     os.getenv("AUTOPCR_JJC_SIMULATOR_URL", "http://localhost:8080")
 )
 jjc_server_jp.configure_simulator(
-    os.getenv("AUTOPCR_JJC_SIMULATOR_URL_JP", "http://mzq-server-jp:8080")
+    os.getenv("AUTOPCR_JJC_SIMULATOR_URL_JP", "http://mzq-server-jp:8080"),
+    batch_size=4,
+    timeout=240,
 )
 
 prefix = "#"
@@ -364,7 +366,13 @@ async def _handle_jjc_suggestion(
 
     if len(defends) == 1:
         enemy_ids = defends[0]
-        await botev.send(f"防守方「{format_team_name(enemy_ids, prefer_jp=is_jp)}」\n正在获取建议...")
+        using_fallback = is_jp and manager.uses_jp_fallback(enemy_ids)
+        hint = (
+            "含模型词表外日服新角色，正在通过同定位替身召回与日服候选池实机模拟..."
+            if using_fallback
+            else "正在获取建议..."
+        )
+        await botev.send(f"防守方「{format_team_name(enemy_ids, prefer_jp=is_jp)}」\n{hint}")
         try:
             results = await manager.get_attack_recommendations(enemy_ids)
         except Exception as exc:
@@ -372,9 +380,9 @@ async def _handle_jjc_suggestion(
             return
 
         if not results:
-            if is_jp and not manager.model_manager.supports_team(enemy_ids):
+            if using_fallback:
                 await botev.finish(
-                    "未找到可行的拆法（当前防守含模型词表未收录的日服新角色且暂无缓存，请先使用 #rjjc模拟 手动测试）"
+                    "未找到 80%+ 胜率拆法（已通过替身召回与日服候选池实机模拟，可用 #rjjc模拟 手动测试并沉淀新进攻队）"
                 )
             await botev.finish("未找到可行的拆法")
         msg = "推荐拆法:\n" + "\n".join(
@@ -385,8 +393,14 @@ async def _handle_jjc_suggestion(
         img = await drawer.draw_jjc_suggestion(results[:10])
         await botev.send(outp_b64(img))
     else:
+        using_fallback = is_jp and any(manager.uses_jp_fallback(deck) for deck in defends)
+        hint = (
+            "含模型词表外日服新角色，正在通过同定位替身召回与日服候选池实机模拟..."
+            if using_fallback
+            else "正在获取建议..."
+        )
         def_str = "\n".join(format_team_name(deck, prefer_jp=is_jp) for deck in defends)
-        await botev.send(f"防守方「{def_str}」\n正在获取建议...")
+        await botev.send(f"防守方「{def_str}」\n{hint}")
         try:
             candidates = await manager.get_pjjc_recommendations(defends)
         except Exception as exc:
@@ -394,9 +408,9 @@ async def _handle_jjc_suggestion(
             return
         msg, img = await _format_pjjc_candidates(candidates, prefer_jp=is_jp)
         if not msg:
-            if is_jp and any(not manager.model_manager.supports_team(deck) for deck in defends):
+            if using_fallback:
                 await botev.finish(
-                    "未找到可行的拆法（部分防守含模型词表未收录的日服新角色且暂无缓存，请先使用 #rjjc模拟 手动测试）"
+                    "未找到可行的无冲三队拆法（已通过替身召回与日服候选池实机模拟，可用 #rjjc模拟 手动测试并沉淀新进攻队）"
                 )
             await botev.finish("未找到可行的拆法")
         await botev.send("\n\n".join(msg))
