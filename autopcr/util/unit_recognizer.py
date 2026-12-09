@@ -15,6 +15,7 @@ from dataclasses_json import dataclass_json
 
 from ..constants import CACHE_DIR
 from ..db.imagemgr import instance as imagemgr
+from .jp_support import get_jp_unlocked_base_ids, jp_has_unit, resolve_unit_name
 
 @dataclass_json
 @dataclass
@@ -232,9 +233,11 @@ class UnitRecognizer:
     def _resolve_match_result(best_uid: int, similarity: int, db, threshold: int = 60) -> Tuple[int, int, str, int]:
         unit_id = best_uid // 100
         star = int((best_uid % 100) / 10)
-        if similarity < threshold or (unit_id * 100 + 1) not in db.unit_data:
+        uid6 = unit_id * 100 + 1
+        in_cn = getattr(db, "dbmgr", None) is not None and uid6 in db.unit_data
+        if similarity < threshold or (not in_cn and not jp_has_unit(uid6)):
             return 0, 0, "Unknown", similarity
-        return unit_id, star, db.get_unit_name(unit_id * 100 + 1), similarity
+        return unit_id, star, resolve_unit_name(uid6), similarity
 
     @classmethod
     def _prepare_query_features(cls, img: Image.Image) -> Tuple[bytes, np.ndarray, np.ndarray, np.ndarray]:
@@ -409,8 +412,11 @@ class UnitRecognizer:
                     self._templates = {}
 
             updated = False
-            for uid in db.unlock_unit_condition:
-                uid = uid // 100
+            cn_unlocks = [uid // 100 for uid in db.unlock_unit_condition] if getattr(db, "dbmgr", None) is not None else []
+            all_base_ids = list(
+                dict.fromkeys(cn_unlocks + get_jp_unlocked_base_ids())
+            )
+            for uid in all_base_ids:
                 for star in [1, 3, 6]:
                     uid_id = uid * 100 + star * 10 + 1
                     if uid_id in self._templates:

@@ -1,7 +1,9 @@
 #type: ignore
+from io import BytesIO
 from typing import List
 from .assetmgr import instance as assetmgr
 from ..constants import CACHE_DIR
+from ..util import aiorequests
 from pathlib import Path
 from PIL import Image
 
@@ -36,6 +38,48 @@ class imagemgr:
         url = f"/daily/image/unit_icon_unit_{unit}.png"
         return url
 
+    @staticmethod
+    async def _fallback_unit_icon(unit_id: int, star: int):
+        """Fetch unit icon from local HoshinoBot/kanna_note assets or estertion CDN."""
+        cands = list(
+            dict.fromkeys(
+                [
+                    unit_id * 100 + star * 10 + 1,
+                    unit_id * 100 + 31,
+                    unit_id * 100 + 11,
+                    unit_id * 100 + 61,
+                ]
+            )
+        )
+        local_dirs = (
+            Path("/HoshinoBot/res/img/priconne/unit"),
+            Path("/HoshinoBot/hoshino/modules/kanna_note/resource/img/icon"),
+        )
+        for cand in cands:
+            for base_dir, pattern in (
+                (local_dirs[0], f"icon_unit_{cand}.png"),
+                (local_dirs[1], f"{cand}.png"),
+            ):
+                p = base_dir / pattern
+                if p.is_file():
+                    try:
+                        with Image.open(p) as im:
+                            return im.convert("RGBA")
+                    except Exception:
+                        pass
+        for cand in cands:
+            url = f"https://redive.estertion.win/icon/unit/{cand}.webp"
+            try:
+                resp = await aiorequests.get(url, timeout=10)
+                if resp.status_code == 200:
+                    raw = await resp.content
+                    if raw:
+                        with Image.open(BytesIO(raw)) as im:
+                            return im.convert("RGBA")
+            except Exception:
+                continue
+        return None
+
     async def unit_icon(self, unit_id: int, star: int = 3) -> Image:
         if unit_id > 100000:
             unit_id //= 100
@@ -47,7 +91,10 @@ class imagemgr:
         try:
             image = await assetmgr.unit_icon(unit)
         except Exception:
+            image = await self._fallback_unit_icon(unit_id, star)
+        if image is None:
             return None
+        path.parent.mkdir(parents=True, exist_ok=True)
         image.save(path)
         return image
 
