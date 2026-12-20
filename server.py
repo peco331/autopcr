@@ -1154,60 +1154,65 @@ async def ocr_team(botev: BotEvent):
 
 
 # === 竞技场回刺/换防/透视工具指令（基于本机 MZQ 实时模拟）===
+def _parse_arena_back_args(msg: List[str], kind: str) -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {
+        f"opponent_{kind}_rank": -1,
+        f"opponent_{kind}_attack_team_id": 1,
+    }
+    nums: List[int] = []
+    remain: List[str] = []
+    for tok in msg:
+        if tok in ("复验", "加赛", "verify"):
+            cfg[f"{kind}_back_extra_verify"] = True
+        elif tok in ("仅查", "不配队", "dry"):
+            cfg[f"{kind}_back_auto_set_deck"] = False
+        elif tok in ("全卡", "不限box", "all"):
+            cfg[f"{kind}_back_only_owned"] = False
+        else:
+            try:
+                nums.append(int(tok))
+            except ValueError:
+                remain.append(tok)
+    if len(nums) >= 1:
+        cfg[f"opponent_{kind}_rank"] = nums[0]
+    if len(nums) >= 2:
+        cfg[f"opponent_{kind}_attack_team_id"] = nums[1]
+    if len(nums) > 2:
+        remain.extend(str(x) for x in nums[2:])
+    msg[:] = remain
+    return cfg
+
+
 @register_tool("jjc回刺", "jjc_back")
 async def jjc_back_cmd(botev: BotEvent):
-    msg = list(await botev.message())
-    opponent_jjc_rank = -1
-    opponent_jjc_attack_team_id = 1
-    if msg:
-        try:
-            opponent_jjc_rank = int(msg[0])
-            msg.pop(0)
-        except ValueError:
-            pass
-    if msg:
-        try:
-            opponent_jjc_attack_team_id = int(msg[0])
-            msg.pop(0)
-        except ValueError:
-            pass
-    return {
-        "opponent_jjc_rank": opponent_jjc_rank,
-        "opponent_jjc_attack_team_id": opponent_jjc_attack_team_id,
-    }
+    msg = await botev.message()
+    return _parse_arena_back_args(msg, "jjc")
 
 
 @register_tool("pjjc回刺", "pjjc_back")
 async def pjjc_back_cmd(botev: BotEvent):
-    msg = list(await botev.message())
-    opponent_pjjc_rank = -1
-    opponent_pjjc_attack_team_id = 1
-    if msg:
-        try:
-            opponent_pjjc_rank = int(msg[0])
-            msg.pop(0)
-        except ValueError:
-            pass
-    if msg:
-        try:
-            opponent_pjjc_attack_team_id = int(msg[0])
-            msg.pop(0)
-        except ValueError:
-            pass
-    return {
-        "opponent_pjjc_rank": opponent_pjjc_rank,
-        "opponent_pjjc_attack_team_id": opponent_pjjc_attack_team_id,
-    }
+    msg = await botev.message()
+    return _parse_arena_back_args(msg, "pjjc")
 
 
 @register_tool("jjc透视", "jjc_info")
 async def jjc_info_cmd(botev: BotEvent):
-    return {}
+    msg = await botev.message()
+    cfg: Dict[str, Any] = {}
+    if msg and msg[0] in ("刷新", "nocache"):
+        cfg["jjc_info_cache"] = False
+        msg.pop(0)
+    return cfg
 
 
 @register_tool("pjjc透视", "pjjc_info")
 async def pjjc_info_cmd(botev: BotEvent):
-    return {}
+    msg = await botev.message()
+    cfg: Dict[str, Any] = {}
+    if msg and msg[0] in ("刷新", "nocache"):
+        cfg["pjjc_info_cache"] = False
+        msg.pop(0)
+    return cfg
 
 
 @register_tool("pjjc换防", "pjjc_def_shuffle_team")
