@@ -58,6 +58,10 @@ sv_help = f"""
 - {prefix}定时日志 查看定时运行状态
 - {prefix}查角色 [昵称] 查看角色练度
 - {prefix}查缺角色 查看缺少的限定常驻角色
+- {prefix}jjc回刺 [排名/记录号] [方案号] 基于MZQ实时模拟查解并自动设进攻队
+- {prefix}pjjc回刺 [排名/记录号] [方案号] 基于MZQ实时模拟3队无冲突解并自动设进攻队
+- {prefix}pjjc换防 / {prefix}pjjc换攻 随机错排PJJC防守/进攻3队
+- {prefix}jjc透视 / {prefix}pjjc透视 透视双场前51名玩家
 - {prefix}查ex装备 [会战] 查看ex装备库存
 - {prefix}查探险编队 根据记忆碎片角色编队战力相当的队伍
 - {prefix}查兑换角色碎片 [开换] 查询兑换特别角色的记忆碎片策略
@@ -1147,3 +1151,70 @@ async def ocr_team(botev: BotEvent):
             for id, team in enumerate(result)
     )
     await botev.finish(msg)
+
+
+# === 竞技场回刺/换防/透视工具指令（基于本机 MZQ 实时模拟）===
+@register_tool("jjc回刺", "jjc_back")
+async def jjc_back_cmd(botev: BotEvent):
+    msg = list(await botev.message())
+    opponent_jjc_rank = -1
+    opponent_jjc_attack_team_id = 1
+    if msg:
+        try:
+            opponent_jjc_rank = int(msg[0])
+            msg.pop(0)
+        except ValueError:
+            pass
+    if msg:
+        try:
+            opponent_jjc_attack_team_id = int(msg[0])
+            msg.pop(0)
+        except ValueError:
+            pass
+    return {
+        "opponent_jjc_rank": opponent_jjc_rank,
+        "opponent_jjc_attack_team_id": opponent_jjc_attack_team_id,
+    }
+
+
+@register_tool("pjjc回刺", "pjjc_back")
+async def pjjc_back_cmd(botev: BotEvent):
+    msg = list(await botev.message())
+    opponent_pjjc_rank = -1
+    opponent_pjjc_attack_team_id = 1
+    if msg:
+        try:
+            opponent_pjjc_rank = int(msg[0])
+            msg.pop(0)
+        except ValueError:
+            pass
+    if msg:
+        try:
+            opponent_pjjc_attack_team_id = int(msg[0])
+            msg.pop(0)
+        except ValueError:
+            pass
+    return {
+        "opponent_pjjc_rank": opponent_pjjc_rank,
+        "opponent_pjjc_attack_team_id": opponent_pjjc_attack_team_id,
+    }
+
+
+@register_tool("jjc透视", "jjc_info")
+async def jjc_info_cmd(botev: BotEvent):
+    return {}
+
+
+@register_tool("pjjc透视", "pjjc_info")
+async def pjjc_info_cmd(botev: BotEvent):
+    return {}
+
+
+@register_tool("pjjc换防", "pjjc_def_shuffle_team")
+async def pjjc_def_shuffle_cmd(botev: BotEvent):
+    return {}
+
+
+@register_tool("pjjc换攻", "pjjc_atk_shuffle_team")
+async def pjjc_atk_shuffle_cmd(botev: BotEvent):
+    return {}

@@ -19,6 +19,7 @@ from .story import *
 from .sweep import *
 from .tower import *
 from .tools import *
+from .arena_back import *
 from .travel import *
 from .unit import *
 from .talent import *
@@ -230,5 +231,11 @@ tool_modules = ModuleList(
         remove_cb_ex_equip,
         remove_cb_support,
         redeem_unit_swap,
+        jjc_back,
+        pjjc_back,
+        jjc_info,
+        pjjc_info,
+        pjjc_def_shuffle_team,
+        pjjc_atk_shuffle_team,
     ]
 )
