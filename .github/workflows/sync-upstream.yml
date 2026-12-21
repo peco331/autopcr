@@ -28,6 +28,7 @@ jobs:
       - name: Sync main and dev with upstream/main
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           UPSTREAM_URL: https://github.com/cc004/autopcr.git
           ALERT_LABEL: sync-upstream-alert
         run: |
@@ -48,8 +49,10 @@ jobs:
 
           ensure_label() {
             gh label create "$ALERT_LABEL" \
+              -R "$GITHUB_REPOSITORY" \
               --description "Automated upstream sync requires manual attention" \
-              --color "D93F0B" 2>/dev/null || true
+              --color "D93F0B" \
+              --force
           }
 
           report_alert() {
@@ -57,25 +60,25 @@ jobs:
             local body="$2"
             ensure_label
             local existing_num
-            existing_num="$(gh issue list --state open --label "$ALERT_LABEL" --limit 1 --json number --jq '.[0].number // empty')"
+            existing_num="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label "$ALERT_LABEL" --limit 1 --json number --jq '.[0].number // empty')"
             if [ -n "$existing_num" ]; then
               local seen
-              seen="$(gh issue view "$existing_num" --json body,comments --jq '[.body, (.comments[].body)] | join("\n")')"
+              seen="$(gh issue view "$existing_num" -R "$GITHUB_REPOSITORY" --json body,comments --jq '[.body, (.comments[].body)] | join("\n")')"
               if printf '%s' "$seen" | grep -Fq "$UPSTREAM_SHORT"; then
                 echo "Alert issue #${existing_num} already mentions ${UPSTREAM_SHORT}; skipping duplicate comment."
               else
-                gh issue comment "$existing_num" --body "$body"
+                gh issue comment "$existing_num" -R "$GITHUB_REPOSITORY" --body "$body"
               fi
             else
-              gh issue create --title "$title" --label "$ALERT_LABEL" --body "$body"
+              gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --label "$ALERT_LABEL" --body "$body"
             fi
           }
 
           close_alerts() {
             local nums
-            nums="$(gh issue list --state open --label "$ALERT_LABEL" --json number --jq '.[].number')"
+            nums="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label "$ALERT_LABEL" --json number --jq '.[].number')"
             for num in $nums; do
-              gh issue close "$num" --comment "Resolved: fork is now synced with upstream/main (${UPSTREAM_SHORT})."
+              gh issue close "$num" -R "$GITHUB_REPOSITORY" --comment "Resolved: fork is now synced with upstream/main (${UPSTREAM_SHORT})."
             done
           }
 
