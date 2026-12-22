@@ -60,8 +60,8 @@ sv_help = f"""
 - {prefix}查缺角色 查看缺少的限定常驻角色
 - {prefix}jjc回刺 [排名/记录号] [方案号] 基于MZQ实时模拟查解并自动设进攻队
 - {prefix}pjjc回刺 [排名/记录号] [方案号] [弃1|弃2|弃3|不补解] 3队无冲突解(支持冲突避让补解与弃一队降级)并自动设进攻队
-- {prefix}jjc进攻 [不调星] [队名] 角色1 ... 角色5 手动直接写入JJC进攻队
-- {prefix}pjjc进攻 [不调星] 多行队伍(队名 角色x5，格式对齐一键编队) 手动直接写入PJJC进攻3队
+- {prefix}jjc进攻 / {prefix}jjc防守 [不调星] [队名] 角色1 ... 角色5 手动直接写入JJC进攻/防守队
+- {prefix}pjjc进攻 / {prefix}pjjc防守 [不调星] 多行队伍(队名 角色x5，格式对齐一键编队) 手动直接写入PJJC进攻/防守3队
 - {prefix}pjjc换防 / {prefix}pjjc换攻 随机错排PJJC防守/进攻3队
 - {prefix}jjc透视 / {prefix}pjjc透视 透视双场前51名玩家
 - {prefix}查ex装备 [会战] 查看ex装备库存
@@ -1235,6 +1235,36 @@ async def pjjc_set_atk_cmd(botev: BotEvent):
     return {
         "pjjc_atk_teams_text": teams_text,
         "pjjc_atk_auto_star5": auto_star5,
+    }
+
+
+@register_tool("jjc防守", "jjc_set_def")
+async def jjc_set_def_cmd(botev: BotEvent):
+    raw_msg = await botev.message_raw()
+    msg = await botev.message()
+    auto_star5 = True
+    if is_args_exist(msg, "不调星") or is_args_exist(msg, "nostar"):
+        auto_star5 = False
+    team_text = recover_text_by_tokens(raw_msg, msg)
+    del msg[:]
+    return {
+        "jjc_def_team_text": team_text,
+        "jjc_def_auto_star5": auto_star5,
+    }
+
+
+@register_tool("pjjc防守", "pjjc_set_def")
+async def pjjc_set_def_cmd(botev: BotEvent):
+    raw_msg = await botev.message_raw()
+    msg = await botev.message()
+    auto_star5 = True
+    if is_args_exist(msg, "不调星") or is_args_exist(msg, "nostar"):
+        auto_star5 = False
+    teams_text = recover_text_by_tokens(raw_msg, msg)
+    del msg[:]
+    return {
+        "pjjc_def_teams_text": teams_text,
+        "pjjc_def_auto_star5": auto_star5,
     }
 
 

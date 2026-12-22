@@ -1,11 +1,11 @@
 """
 竞技场增强工具套件（基于本机 jjc_server + mzq-server 实时胜率模拟）。
 
-包含 8 个单次工具模块（均不自动发起战斗/结算，仅查询榜单/历史、实时模拟解阵与更新编队）：
+包含 10 个单次工具模块（均不自动发起战斗/结算，仅查询榜单/历史、实时模拟解阵与更新编队）：
   - jjc_back: JJC 回刺查询（Box 过滤 + Roster 掩码补测 + MZQ 实时胜率 + 自动写进攻队）
   - pjjc_back: PJJC 回刺查询（三层渐进求解：全量缓存组合 -> 冲突避让 Roster 掩码补解 -> 三局两胜弃一队降级 + 自动写 3 队进攻）
-  - jjc_set_atk: 手动直接写入 JJC 进攻队（对齐一键编队语法 + 战前练度自检）
-  - pjjc_set_atk: 手动直接写入 PJJC 进攻 3 队（支持 1-3 队指定/按槽位覆盖 + 跨队防重校验 + 战前练度自检）
+  - jjc_set_atk / jjc_set_def: 手动直接写入 JJC 进攻/防守队（对齐一键编队语法 + 战前练度自检 + 防守限次预检）
+  - pjjc_set_atk / pjjc_set_def: 手动直接写入 PJJC 进攻/防守 3 队（支持 1-3 队按槽位覆盖 + 跨队防重校验 + 战前练度自检 + 防守限次预检）
   - pjjc_def_shuffle_team: PJJC 防守阵容随机错排（带官方换防次数上限检查）
   - pjjc_atk_shuffle_team: PJJC 进攻阵容随机错排
   - jjc_info: JJC 前 51 名透视（默认开启本地缓存）
@@ -638,7 +638,7 @@ def _build_safe_pjjc_decks(
 
 _STAR_UNIT_RE = re.compile(r"^([3-6])星?(.+)$")
 _SLOT_LABEL_RE = re.compile(
-    r"^(?:第\s*([1-3])\s*队|(?:进攻|攻|队|队伍|pjjc|team|t|p|d)\s*([1-3])|([1-3]))$",
+    r"^(?:第\s*([1-3])\s*队|(?:进攻|防守|攻|防|队|队伍|pjjc|team|t|p|d)\s*([1-3])|([1-3]))$",
     re.IGNORECASE,
 )
 
@@ -1327,21 +1327,45 @@ class pjjc_back(_ArenaBackBase):
         self._log("\n".join(out_lines))
 
 
-@description(
-    "手动直接写入 JJC 进攻队（不走求解器），格式对齐一键编队：\n"
-    "如：进攻1 紫罗兰 火机 水多娜 sls els（支持 3水电 星级前缀，可省略队名）"
-)
-@name("jjc进攻队")
-@default(True)
-@booltype("jjc_atk_auto_star5", "自动调星/恢复5★", True)
-@texttype("jjc_atk_team_text", "进攻阵容(1-5名角色)", "")
-class jjc_set_atk(_ArenaBackBase):
-    def auto_star5(self) -> bool:
-        return bool(self.get_config("jjc_atk_auto_star5"))
+def _format_limit_end_time(raw_end_time: Any) -> str:
+    if raw_end_time is None:
+        return "未知时间"
+    if isinstance(raw_end_time, (int, float)):
+        return db.format_time(datetime.fromtimestamp(raw_end_time))
+    return db.format_time(db.parse_time(raw_end_time))
+
+
+def _check_defend_limit(module: Module, limit_info: Any) -> None:
+    """统一校验 JJC/PJJC 官方换防次数上限并输出剩余额度日志。"""
+    if not limit_info:
+        return
+    if limit_info.round_max_limited_times and limit_info.round_times >= limit_info.round_max_limited_times:
+        ok_time = _format_limit_end_time(limit_info.round_end_time)
+        raise AbortError(f"已达到本轮换防次数上限({limit_info.round_max_limited_times})，请于 {ok_time} 后再试")
+    if limit_info.daily_max_limited_times and limit_info.daily_times >= limit_info.daily_max_limited_times:
+        raise AbortError(f"已达到今日换防次数上限({limit_info.daily_max_limited_times})，请于明日再试")
+    msg = f"（{_format_limit_end_time(limit_info.round_end_time)}刷新）" if limit_info.round_times else ""
+    module._log(
+        f"本轮换防次数：{limit_info.round_times}/{limit_info.round_max_limited_times}{msg}\n"
+        f"今日换防次数：{limit_info.daily_times}/{limit_info.daily_max_limited_times}"
+    )
+
+
+class _SingleManualDeckBase(_ArenaBackBase):
+    def party_type(self) -> ePartyType:
+        raise NotImplementedError
+
+    def side_label(self) -> str:
+        raise NotImplementedError
+
+    def team_text(self) -> str:
+        raise NotImplementedError
+
+    async def pre_write_check(self, client: pcrclient) -> None:
+        pass
 
     async def do_task(self, client: pcrclient):
-        text = str(self.get_config("jjc_atk_team_text") or "")
-        parsed = _parse_manual_arena_teams(text, max_teams=1)
+        parsed = _parse_manual_arena_teams(self.team_text(), max_teams=1)
         _slot, label, units, stars = parsed[0]
 
         missing = [db.get_unit_name(u) for u in units if u not in client.data.unit]
@@ -1349,6 +1373,8 @@ class jjc_set_atk(_ArenaBackBase):
             raise AbortError(f"未持有角色：{'、'.join(missing)}")
         if len(units) < 5:
             self._warn(f"{label}仅包含 {len(units)} 名角色（不足 5 人）")
+
+        await self.pre_write_check(client)
 
         star_overrides = {u: s for u, s in zip(units, stars)}
         star_fixes = self._audit_and_fix_units(
@@ -1363,26 +1389,25 @@ class jjc_set_atk(_ArenaBackBase):
             await client.unit_change_rarity(star_fixes)
 
         sorted_ids = db.deck_sort_unit(units)
-        await client.deck_update(ePartyType.ARENA, sorted_ids)
-        self._log(f"来源：手动指定 | 已写入 JJC 进攻队（{label}）：{_format_unit_names(sorted_ids)}")
+        await client.deck_update(self.party_type(), sorted_ids)
+        self._log(f"来源：手动指定 | 已写入 JJC {self.side_label()}（{label}）：{_format_unit_names(sorted_ids)}")
 
 
-@description(
-    "手动直接写入 PJJC 进攻队（不走求解器），格式对齐一键编队，一行一队（支持 1-3 队）：\n"
-    "如：\n进攻1 紫罗兰 火机 水多娜 sls els\n进攻2 水星 水电 妹弓 白猫 黑猫\n进攻3 春剑 黄骑 蜘蛛 梦狐 雪女\n"
-    "若行首使用 队1/队2/队3（或 1/2/3）可只覆盖指定槽位并保留其余队伍。"
-)
-@name("pjjc进攻队")
-@default(True)
-@booltype("pjjc_atk_auto_star5", "自动调星/恢复5★", True)
-@texttype("pjjc_atk_teams_text", "进攻阵容(一行一队)", "")
-class pjjc_set_atk(_ArenaBackBase):
-    def auto_star5(self) -> bool:
-        return bool(self.get_config("pjjc_atk_auto_star5"))
+class _PjjcManualDeckBase(_ArenaBackBase):
+    def slot_party_type(self, slot_i: int) -> ePartyType:
+        raise NotImplementedError
+
+    def side_label(self) -> str:
+        raise NotImplementedError
+
+    def teams_text(self) -> str:
+        raise NotImplementedError
+
+    async def pre_write_check(self, client: pcrclient) -> None:
+        pass
 
     async def do_task(self, client: pcrclient):
-        text = str(self.get_config("pjjc_atk_teams_text") or "")
-        parsed = _parse_manual_arena_teams(text, max_teams=3)
+        parsed = _parse_manual_arena_teams(self.teams_text(), max_teams=3)
 
         specified_by_slot: Dict[int, Tuple[str, List[int], List[Optional[int]]]] = {}
         missing_all: List[str] = []
@@ -1404,7 +1429,7 @@ class pjjc_set_atk(_ArenaBackBase):
                 label, units, _stars = specified_by_slot[slot_i]
                 final_slots[slot_i] = (db.deck_sort_unit(units), f"手动:{label}")
             else:
-                party_type = getattr(ePartyType, f"GRAND_ARENA_{slot_i + 1}")
+                party_type = self.slot_party_type(slot_i)
                 old = client.data.deck_list.get(party_type)
                 old_ids: List[int] = []
                 if old:
@@ -1413,7 +1438,9 @@ class pjjc_set_atk(_ArenaBackBase):
                         if uid and uid in client.data.unit and uid not in old_ids:
                             old_ids.append(uid)
                 if not old_ids:
-                    raise AbortError(f"第{slot_i + 1}队未指定且原进攻队为空，请完整提供第{slot_i + 1}队阵容")
+                    raise AbortError(
+                        f"第{slot_i + 1}队未指定且原{self.side_label()}为空，请完整提供第{slot_i + 1}队阵容"
+                    )
                 final_slots[slot_i] = (db.deck_sort_unit(old_ids), "保留原队")
 
         for a, b in itertools.combinations(range(3), 2):
@@ -1429,7 +1456,9 @@ class pjjc_set_atk(_ArenaBackBase):
                     f"请同时指定第{kept_slot + 1}队或完整传入 3 队"
                 )
 
-        # 仅对本次手动指定的角色执行调星与战前练度自检
+        # 在消费任何换防次数或调星前先完成限次预检
+        await self.pre_write_check(client)
+
         all_spec_units: List[int] = []
         star_overrides: Dict[int, Optional[int]] = {}
         for slot_i in sorted(specified_by_slot):
@@ -1451,7 +1480,7 @@ class pjjc_set_atk(_ArenaBackBase):
 
         deck_list: List[DeckListData] = []
         for slot_i in range(3):
-            party_type = getattr(ePartyType, f"GRAND_ARENA_{slot_i + 1}")
+            party_type = self.slot_party_type(slot_i)
             deck = DeckListData()
             deck.deck_number = party_type
             deck.unit_list = list(final_slots[slot_i][0])
@@ -1460,11 +1489,109 @@ class pjjc_set_atk(_ArenaBackBase):
         await client.deck_update_list(deck_list)
 
         self._log(
-            f"来源：手动指定 | 已写入 PJJC 进攻队（更新第 {','.join(str(s + 1) for s in sorted(specified_by_slot))} 队）"
+            f"来源：手动指定 | 已写入 PJJC {self.side_label()}（更新第 {','.join(str(s + 1) for s in sorted(specified_by_slot))} 队）"
         )
         for slot_i in range(3):
             units, tag = final_slots[slot_i]
             self._log(f"  写入第{slot_i + 1}队 [{tag}]：{_format_unit_names(units)}")
+
+
+@description(
+    "手动直接写入 JJC 进攻队（不走求解器），格式对齐一键编队：\n"
+    "如：进攻1 紫罗兰 火机 水多娜 sls els（支持 3水电 星级前缀，可省略队名）"
+)
+@name("jjc进攻队")
+@default(True)
+@booltype("jjc_atk_auto_star5", "自动调星/恢复5★", True)
+@texttype("jjc_atk_team_text", "进攻阵容(1-5名角色)", "")
+class jjc_set_atk(_SingleManualDeckBase):
+    def party_type(self) -> ePartyType:
+        return ePartyType.ARENA
+
+    def side_label(self) -> str:
+        return "进攻队"
+
+    def team_text(self) -> str:
+        return str(self.get_config("jjc_atk_team_text") or "")
+
+    def auto_star5(self) -> bool:
+        return bool(self.get_config("jjc_atk_auto_star5"))
+
+
+@description(
+    "手动直接写入 JJC 防守队（自动检查官方换防次数上限），格式对齐一键编队：\n"
+    "如：防守1 跳跳虎 蜘蛛 水多娜 sls 蚊子（支持 3水电 星级前缀，可省略队名）"
+)
+@name("jjc防守队")
+@default(True)
+@booltype("jjc_def_auto_star5", "自动调星/恢复5★", True)
+@texttype("jjc_def_team_text", "防守阵容(1-5名角色)", "")
+class jjc_set_def(_SingleManualDeckBase):
+    def party_type(self) -> ePartyType:
+        return ePartyType.ARENA_DEF
+
+    def side_label(self) -> str:
+        return "防守队"
+
+    def team_text(self) -> str:
+        return str(self.get_config("jjc_def_team_text") or "")
+
+    def auto_star5(self) -> bool:
+        return bool(self.get_config("jjc_def_auto_star5"))
+
+    async def pre_write_check(self, client: pcrclient) -> None:
+        info = await client.get_arena_info()
+        _check_defend_limit(self, getattr(info, "update_deck_times_limit", None))
+
+
+@description(
+    "手动直接写入 PJJC 进攻队（不走求解器），格式对齐一键编队，一行一队（支持 1-3 队）：\n"
+    "如：\n进攻1 紫罗兰 火机 水多娜 sls els\n进攻2 水星 水电 妹弓 白猫 黑猫\n进攻3 春剑 黄骑 蜘蛛 梦狐 雪女\n"
+    "若行首使用 队1/队2/队3（或 1/2/3）可只覆盖指定槽位并保留其余队伍。"
+)
+@name("pjjc进攻队")
+@default(True)
+@booltype("pjjc_atk_auto_star5", "自动调星/恢复5★", True)
+@texttype("pjjc_atk_teams_text", "进攻阵容(一行一队)", "")
+class pjjc_set_atk(_PjjcManualDeckBase):
+    def slot_party_type(self, slot_i: int) -> ePartyType:
+        return getattr(ePartyType, f"GRAND_ARENA_{slot_i + 1}")
+
+    def side_label(self) -> str:
+        return "进攻队"
+
+    def teams_text(self) -> str:
+        return str(self.get_config("pjjc_atk_teams_text") or "")
+
+    def auto_star5(self) -> bool:
+        return bool(self.get_config("pjjc_atk_auto_star5"))
+
+
+@description(
+    "手动直接写入 PJJC 防守队（自动检查官方换防次数上限），格式对齐一键编队，一行一队（支持 1-3 队）：\n"
+    "如：\n防守1 跳跳虎 蜘蛛 水多娜 sls 蚊子\n防守2 布丁 黄骑 水星 修驴 梦狐\n防守3 若菜 妹弓 水emt 魔驴 雪女\n"
+    "若行首使用 防守1/队1/1 等槽位编号，可只覆盖指定槽位并保留其余防守队。"
+)
+@name("pjjc防守队")
+@default(True)
+@booltype("pjjc_def_auto_star5", "自动调星/恢复5★", True)
+@texttype("pjjc_def_teams_text", "防守阵容(一行一队)", "")
+class pjjc_set_def(_PjjcManualDeckBase):
+    def slot_party_type(self, slot_i: int) -> ePartyType:
+        return getattr(ePartyType, f"GRAND_ARENA_DEF_{slot_i + 1}")
+
+    def side_label(self) -> str:
+        return "防守队"
+
+    def teams_text(self) -> str:
+        return str(self.get_config("pjjc_def_teams_text") or "")
+
+    def auto_star5(self) -> bool:
+        return bool(self.get_config("pjjc_def_auto_star5"))
+
+    async def pre_write_check(self, client: pcrclient) -> None:
+        info = await client.get_grand_arena_info()
+        _check_defend_limit(self, getattr(info, "update_deck_times_limit", None))
 
 
 class _ArenaInfoBase(Module):
@@ -1571,14 +1698,4 @@ class pjjc_def_shuffle_team(_ShuffleTeamBase):
 
     async def check_limit(self, client: pcrclient):
         info = await client.get_grand_arena_info()
-        limit_info = info.update_deck_times_limit
-        if limit_info.round_times == limit_info.round_max_limited_times:
-            ok_time = db.format_time(db.parse_time(limit_info.round_end_time))
-            raise AbortError(f"已达到本轮换防次数上限({limit_info.round_max_limited_times})，请于 {ok_time} 后再试")
-        if limit_info.daily_times == limit_info.daily_max_limited_times:
-            raise AbortError(f"已达到今日换防次数上限({limit_info.daily_max_limited_times})，请于明日再试")
-        msg = f"（{db.format_time(db.parse_time(limit_info.round_end_time))}刷新）" if limit_info.round_times else ""
-        self._log(
-            f"本轮换防次数：{limit_info.round_times}/{limit_info.round_max_limited_times}{msg}\n"
-            f"今日换防次数：{limit_info.daily_times}/{limit_info.daily_max_limited_times}"
-        )
+        _check_defend_limit(self, getattr(info, "update_deck_times_limit", None))
