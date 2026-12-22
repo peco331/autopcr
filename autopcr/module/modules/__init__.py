@@ -233,6 +233,8 @@ tool_modules = ModuleList(
         redeem_unit_swap,
         jjc_back,
         pjjc_back,
+        jjc_set_atk,
+        pjjc_set_atk,
         jjc_info,
         pjjc_info,
         pjjc_def_shuffle_team,

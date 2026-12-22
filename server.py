@@ -59,7 +59,9 @@ sv_help = f"""
 - {prefix}查角色 [昵称] 查看角色练度
 - {prefix}查缺角色 查看缺少的限定常驻角色
 - {prefix}jjc回刺 [排名/记录号] [方案号] 基于MZQ实时模拟查解并自动设进攻队
-- {prefix}pjjc回刺 [排名/记录号] [方案号] 基于MZQ实时模拟3队无冲突解并自动设进攻队
+- {prefix}pjjc回刺 [排名/记录号] [方案号] [弃1|弃2|弃3|不补解] 3队无冲突解(支持冲突避让补解与弃一队降级)并自动设进攻队
+- {prefix}jjc进攻 [不调星] [队名] 角色1 ... 角色5 手动直接写入JJC进攻队
+- {prefix}pjjc进攻 [不调星] 多行队伍(队名 角色x5，格式对齐一键编队) 手动直接写入PJJC进攻3队
 - {prefix}pjjc换防 / {prefix}pjjc换攻 随机错排PJJC防守/进攻3队
 - {prefix}jjc透视 / {prefix}pjjc透视 透视双场前51名玩家
 - {prefix}查ex装备 [会战] 查看ex装备库存
@@ -1153,7 +1155,7 @@ async def ocr_team(botev: BotEvent):
     await botev.finish(msg)
 
 
-# === 竞技场回刺/换防/透视工具指令（基于本机 MZQ 实时模拟）===
+# === 竞技场回刺/手动进攻/换防/透视工具指令（基于本机 MZQ 实时模拟）===
 def _parse_arena_back_args(msg: List[str], kind: str) -> Dict[str, Any]:
     cfg: Dict[str, Any] = {
         f"opponent_{kind}_rank": -1,
@@ -1161,6 +1163,11 @@ def _parse_arena_back_args(msg: List[str], kind: str) -> Dict[str, Any]:
     }
     nums: List[int] = []
     remain: List[str] = []
+    drop_map = {
+        "弃1": 1, "弃一": 1, "drop1": 1,
+        "弃2": 2, "弃二": 2, "drop2": 2,
+        "弃3": 3, "弃三": 3, "drop3": 3,
+    }
     for tok in msg:
         if tok in ("复验", "加赛", "verify"):
             cfg[f"{kind}_back_extra_verify"] = True
@@ -1168,6 +1175,12 @@ def _parse_arena_back_args(msg: List[str], kind: str) -> Dict[str, Any]:
             cfg[f"{kind}_back_auto_set_deck"] = False
         elif tok in ("全卡", "不限box", "all"):
             cfg[f"{kind}_back_only_owned"] = False
+        elif kind == "pjjc" and tok.lower() in drop_map:
+            cfg["pjjc_back_drop_slot"] = drop_map[tok.lower()]
+        elif kind == "pjjc" and tok.lower() in ("不补解", "norecall"):
+            cfg["pjjc_back_conflict_recall"] = False
+        elif kind == "pjjc" and tok.lower() in ("不弃队", "nodrop"):
+            cfg["pjjc_back_allow_drop_one"] = False
         else:
             try:
                 nums.append(int(tok))
@@ -1193,6 +1206,36 @@ async def jjc_back_cmd(botev: BotEvent):
 async def pjjc_back_cmd(botev: BotEvent):
     msg = await botev.message()
     return _parse_arena_back_args(msg, "pjjc")
+
+
+@register_tool("jjc进攻", "jjc_set_atk")
+async def jjc_set_atk_cmd(botev: BotEvent):
+    raw_msg = await botev.message_raw()
+    msg = await botev.message()
+    auto_star5 = True
+    if is_args_exist(msg, "不调星") or is_args_exist(msg, "nostar"):
+        auto_star5 = False
+    team_text = recover_text_by_tokens(raw_msg, msg)
+    del msg[:]
+    return {
+        "jjc_atk_team_text": team_text,
+        "jjc_atk_auto_star5": auto_star5,
+    }
+
+
+@register_tool("pjjc进攻", "pjjc_set_atk")
+async def pjjc_set_atk_cmd(botev: BotEvent):
+    raw_msg = await botev.message_raw()
+    msg = await botev.message()
+    auto_star5 = True
+    if is_args_exist(msg, "不调星") or is_args_exist(msg, "nostar"):
+        auto_star5 = False
+    teams_text = recover_text_by_tokens(raw_msg, msg)
+    del msg[:]
+    return {
+        "pjjc_atk_teams_text": teams_text,
+        "pjjc_atk_auto_star5": auto_star5,
+    }
 
 
 @register_tool("jjc透视", "jjc_info")
