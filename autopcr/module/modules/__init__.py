@@ -20,6 +20,7 @@ from .sweep import *
 from .tower import *
 from .tools import *
 from .arena_back import *
+from .arena_intel import *
 from .travel import *
 from .unit import *
 from .talent import *
@@ -241,5 +242,10 @@ tool_modules = ModuleList(
         pjjc_info,
         pjjc_def_shuffle_team,
         pjjc_atk_shuffle_team,
+        jjc_intel_stats,
+        pjjc_intel_stats,
+        jjc_auto_def,
+        pjjc_auto_def,
+        pjjc_blind_atk,
     ]
 )

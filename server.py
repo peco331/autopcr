@@ -58,8 +58,11 @@ sv_help = f"""
 - {prefix}定时日志 查看定时运行状态
 - {prefix}查角色 [昵称] 查看角色练度
 - {prefix}查缺角色 查看缺少的限定常驻角色
-- {prefix}jjc回刺 [排名/记录号] [方案号] 基于MZQ实时模拟查解并自动设进攻队
-- {prefix}pjjc回刺 [排名/记录号] [方案号] [弃1|弃2|弃3|不补解] 3队无冲突解(支持冲突避让补解与弃一队降级)并自动设进攻队
+- {prefix}jjc回刺 [排名/记录号|防守|战报] [方案号] 基于MZQ实时模拟查解并自动设进攻队
+- {prefix}pjjc回刺 [排名/记录号|防守|战报] [方案号] [弃1|弃2|弃3|不补解] 3队无冲突解(支持冲突避让补解与弃一队降级)并自动设进攻队
+- {prefix}jjc战报统计 / {prefix}pjjc战报统计 [天数] 增量同步并统计双场被刺战报、高频对手与易破防队
+- {prefix}jjc配防 / {prefix}pjjc配防 [-k|对手名|天数] [仅查|不调星|强制|方案N] 基于历史被刺/环境威胁池求解最优防阵并一键换防
+- {prefix}pjjc盲攻 [排名|对手名|方案N] [仅查|复验] 基于环境/对手历史/手动多行防守池算三局两胜最优3队并写进攻
 - {prefix}jjc进攻 / {prefix}jjc防守 [不调星] [队名] 角色1 ... 角色5 手动直接写入JJC进攻/防守队
 - {prefix}pjjc进攻 / {prefix}pjjc防守 [不调星] 多行队伍(队名 角色x5，格式对齐一键编队) 手动直接写入PJJC进攻/防守3队
 - {prefix}pjjc换防 / {prefix}pjjc换攻 随机错排PJJC防守/进攻3队
@@ -1157,41 +1160,74 @@ async def ocr_team(botev: BotEvent):
 
 # === 竞技场回刺/手动进攻/换防/透视工具指令（基于本机 MZQ 实时模拟）===
 def _parse_arena_back_args(msg: List[str], kind: str) -> Dict[str, Any]:
+    import re as _re
+
     cfg: Dict[str, Any] = {
         f"opponent_{kind}_rank": -1,
         f"opponent_{kind}_attack_team_id": 1,
+        f"{kind}_back_target_mode": "auto",
     }
     nums: List[int] = []
     remain: List[str] = []
+    explicit_plan = None
+    explicit_def_idx = None
     drop_map = {
         "弃1": 1, "弃一": 1, "drop1": 1,
         "弃2": 2, "弃二": 2, "drop2": 2,
         "弃3": 3, "弃三": 3, "drop3": 3,
     }
     for tok in msg:
+        low = tok.lower()
         if tok in ("复验", "加赛", "verify"):
             cfg[f"{kind}_back_extra_verify"] = True
         elif tok in ("仅查", "不配队", "dry"):
             cfg[f"{kind}_back_auto_set_deck"] = False
         elif tok in ("全卡", "不限box", "all"):
             cfg[f"{kind}_back_only_owned"] = False
-        elif kind == "pjjc" and tok.lower() in drop_map:
-            cfg["pjjc_back_drop_slot"] = drop_map[tok.lower()]
-        elif kind == "pjjc" and tok.lower() in ("不补解", "norecall"):
+        elif low in ("防守", "被刺", "def", "defense"):
+            cfg[f"{kind}_back_target_mode"] = "defense"
+        elif low in ("战报", "历史", "记录", "history"):
+            cfg[f"{kind}_back_target_mode"] = "history"
+        elif _re.fullmatch(r"(?:防守|被刺|def|defense)(\d+)", low):
+            m = _re.fullmatch(r"(?:防守|被刺|def|defense)(\d+)", low)
+            cfg[f"{kind}_back_target_mode"] = "defense"
+            explicit_def_idx = max(1, int(m.group(1)))
+        elif _re.fullmatch(r"(?:方案#?|#)(\d+)", low):
+            m = _re.fullmatch(r"(?:方案#?|#)(\d+)", low)
+            explicit_plan = max(1, int(m.group(1)))
+        elif kind == "pjjc" and low in drop_map:
+            cfg["pjjc_back_drop_slot"] = drop_map[low]
+        elif kind == "pjjc" and low in ("不补解", "norecall"):
             cfg["pjjc_back_conflict_recall"] = False
-        elif kind == "pjjc" and tok.lower() in ("不弃队", "nodrop"):
+        elif kind == "pjjc" and low in ("不弃队", "nodrop"):
             cfg["pjjc_back_allow_drop_one"] = False
         else:
             try:
                 nums.append(int(tok))
             except ValueError:
                 remain.append(tok)
-    if len(nums) >= 1:
-        cfg[f"opponent_{kind}_rank"] = nums[0]
-    if len(nums) >= 2:
-        cfg[f"opponent_{kind}_attack_team_id"] = nums[1]
-    if len(nums) > 2:
-        remain.extend(str(x) for x in nums[2:])
+
+    if explicit_def_idx is not None:
+        cfg[f"opponent_{kind}_rank"] = -explicit_def_idx
+        if len(nums) >= 1 and explicit_plan is None:
+            explicit_plan = nums[0]
+            nums = nums[1:]
+    else:
+        if len(nums) >= 1:
+            if cfg[f"{kind}_back_target_mode"] == "defense":
+                cfg[f"opponent_{kind}_rank"] = -max(1, abs(nums[0]))
+            else:
+                cfg[f"opponent_{kind}_rank"] = nums[0]
+        if len(nums) >= 2 and explicit_plan is None:
+            explicit_plan = nums[1]
+            nums = nums[2:]
+        else:
+            nums = nums[1:] if len(nums) >= 1 else []
+
+    if explicit_plan is not None:
+        cfg[f"opponent_{kind}_attack_team_id"] = explicit_plan
+    if nums:
+        remain.extend(str(x) for x in nums)
     msg[:] = remain
     return cfg
 
@@ -1296,3 +1332,133 @@ async def pjjc_def_shuffle_cmd(botev: BotEvent):
 @register_tool("pjjc换攻", "pjjc_atk_shuffle_team")
 async def pjjc_atk_shuffle_cmd(botev: BotEvent):
     return {}
+
+
+# === 竞技场情报统计 / 双场智能配防 / PJJC 隐藏队盲打进攻 ===
+def _parse_intel_stats_args(msg: List[str], kind: str) -> Dict[str, Any]:
+    import re as _re
+
+    cfg: Dict[str, Any] = {f"{kind}_intel_stats_days": 7}
+    remain: List[str] = []
+    set_days = False
+    for tok in msg:
+        m = _re.fullmatch(r"(\d+)[天dD]?", tok.strip())
+        if m and not set_days:
+            val = max(1, min(60, int(m.group(1))))
+            cfg[f"{kind}_intel_stats_days"] = val
+            set_days = True
+        else:
+            remain.append(tok)
+    msg[:] = remain
+    return cfg
+
+
+@register_tool("jjc战报统计", "jjc_intel_stats")
+async def jjc_intel_stats_cmd(botev: BotEvent):
+    msg = await botev.message()
+    return _parse_intel_stats_args(msg, "jjc")
+
+
+@register_tool("pjjc战报统计", "pjjc_intel_stats")
+async def pjjc_intel_stats_cmd(botev: BotEvent):
+    msg = await botev.message()
+    return _parse_intel_stats_args(msg, "pjjc")
+
+
+def _parse_auto_def_args(msg: List[str], kind: str) -> Dict[str, Any]:
+    import re as _re
+
+    cfg: Dict[str, Any] = {
+        f"{kind}_auto_def_apply": True,
+        f"{kind}_auto_def_auto_star5": True,
+        f"{kind}_auto_def_force": False,
+        f"{kind}_auto_def_plan_id": 1,
+        f"{kind}_auto_def_days": 7,
+        f"{kind}_auto_def_target": "",
+    }
+    target_tokens: List[str] = []
+    for tok in msg:
+        t = tok.strip()
+        low = t.lower()
+        if low in ("仅查", "不配队", "不换防", "dry"):
+            cfg[f"{kind}_auto_def_apply"] = False
+        elif low in ("不调星", "nostar"):
+            cfg[f"{kind}_auto_def_auto_star5"] = False
+        elif low in ("强制", "强写", "force"):
+            cfg[f"{kind}_auto_def_force"] = True
+        elif _re.fullmatch(r"(?:方案#?|#|p)(\d+)", low):
+            m = _re.fullmatch(r"(?:方案#?|#|p)(\d+)", low)
+            cfg[f"{kind}_auto_def_plan_id"] = max(1, min(5, int(m.group(1))))
+        elif _re.fullmatch(r"(\d+)[天d]", low):
+            m = _re.fullmatch(r"(\d+)[天d]", low)
+            d = max(1, min(60, int(m.group(1))))
+            cfg[f"{kind}_auto_def_days"] = d
+            cfg[f"{kind}_auto_def_target"] = str(d)
+        else:
+            target_tokens.append(t)
+
+    if target_tokens:
+        cfg[f"{kind}_auto_def_target"] = " ".join(target_tokens)
+    del msg[:]
+    return cfg
+
+
+@register_tool("jjc配防", "jjc_auto_def")
+async def jjc_auto_def_cmd(botev: BotEvent):
+    msg = await botev.message()
+    return _parse_auto_def_args(msg, "jjc")
+
+
+@register_tool("pjjc配防", "pjjc_auto_def")
+async def pjjc_auto_def_cmd(botev: BotEvent):
+    msg = await botev.message()
+    return _parse_auto_def_args(msg, "pjjc")
+
+
+@register_tool("pjjc盲攻", "pjjc_blind_atk")
+async def pjjc_blind_atk_cmd(botev: BotEvent):
+    import re as _re
+
+    raw_msg = await botev.message_raw()
+    msg = await botev.message()
+    cfg: Dict[str, Any] = {
+        "pjjc_blind_atk_apply": True,
+        "pjjc_blind_atk_auto_star5": True,
+        "pjjc_blind_atk_extra_verify": False,
+        "pjjc_blind_atk_plan_id": 1,
+        "pjjc_blind_atk_target": "",
+        "pjjc_blind_atk_defends_text": "",
+    }
+    kept: List[str] = []
+    for tok in msg:
+        t = tok.strip()
+        low = t.lower()
+        if low in ("仅查", "不配队", "dry"):
+            cfg["pjjc_blind_atk_apply"] = False
+        elif low in ("不调星", "nostar"):
+            cfg["pjjc_blind_atk_auto_star5"] = False
+        elif low in ("复验", "加赛", "verify"):
+            cfg["pjjc_blind_atk_extra_verify"] = True
+        elif _re.fullmatch(r"(?:方案#?|#|p)(\d+)", low):
+            m = _re.fullmatch(r"(?:方案#?|#|p)(\d+)", low)
+            cfg["pjjc_blind_atk_plan_id"] = max(1, min(5, int(m.group(1))))
+        else:
+            kept.append(t)
+
+    recovered = recover_text_by_tokens(raw_msg, kept) if kept else ""
+    has_multi_line = ("\n" in recovered) or any(sep in recovered for sep in ("|", "；", ";"))
+    if has_multi_line and len(kept) >= 12:
+        cfg["pjjc_blind_atk_defends_text"] = recovered
+    elif kept:
+        if len(kept) == 2 and kept[0].isdigit() and kept[1].isdigit():
+            r_val = int(kept[0])
+            if r_val > 0:
+                cfg["pjjc_blind_atk_target"] = str(r_val)
+            cfg["pjjc_blind_atk_plan_id"] = max(1, min(5, int(kept[1])))
+        else:
+            target_str = " ".join(kept)
+            if target_str != "0":
+                cfg["pjjc_blind_atk_target"] = target_str
+
+    del msg[:]
+    return cfg

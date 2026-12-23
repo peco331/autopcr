@@ -40,8 +40,16 @@ from ...model.common import (
 from ...model.enums import ePartyType
 from ...model.error import AbortError
 from ...util.pcr_data import get_id_from_name
-from ..config import booltype, inttype, texttype
+from ..config import booltype, inttype, singlechoice, texttype
 from ..modulebase import Module, default, description, name
+from .arena_intel_store import (
+    BattleRecord,
+    extract_jjc_deck,
+    extract_pjjc_deck_slots,
+    intel_store,
+    is_my_win,
+    resolve_account_key,
+)
 
 
 def _get_jjc_engine():
@@ -862,25 +870,168 @@ class _ArenaBackBase(Module):
             self._warn(f"未开专武1预警：{'、'.join(missing_ue1)}")
         return star_fixes
 
+    def target_mode(self) -> str:
+        return "auto"
+
+    def arena_type(self) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _rank_reach_hint(self_rank: int, cur_rank: int) -> str:
+        if cur_rank <= 0 or self_rank <= 0:
+            return "名次未知"
+        if cur_rank == self_rank:
+            return "同排名"
+        if cur_rank > self_rank:
+            return f"对方已在你下方(+{cur_rank - self_rank}名)"
+        diff = self_rank - cur_rank
+        max_typical = max(15, int(self_rank * 0.25))
+        if diff > max_typical:
+            return f"领先{diff}名，可能超出当前可刷范围"
+        return f"领先{diff}名，可挑战区间"
+
+    async def _sync_history_to_intel(self, client: pcrclient) -> Tuple[int, List[BattleRecord]]:
+        acct_key = resolve_account_key(client, getattr(self, "_parent", None))
+        try:
+            if self.arena_type() == "jjc":
+                return await intel_store.sync_jjc_history(client, acct_key)
+            return await intel_store.sync_pjjc_history(client, acct_key)
+        except Exception as exc:
+            self._warn(f"情报库增量同步失败（不影响回刺）：{exc}")
+            return 0, []
+
+    async def _log_recent_history_summary(self, client: pcrclient, self_rank: int) -> None:
+        inserted, records = await self._sync_history_to_intel(client)
+        if not records:
+            raise AbortError("暂无对战记录")
+        head_records = records[:10]
+        self._log(
+            f"近期{self.arena_type().upper()}攻防战报（当前第 {self_rank} 名 | 本次同步新增 {inserted} 条，展示最新 {len(head_records)} 条）："
+        )
+        rank_cache: Dict[int, int] = {}
+        for idx, rec in enumerate(head_records, 1):
+            ts_str = datetime.fromtimestamp(rec.versus_time).strftime("%m-%d %H:%M") if rec.versus_time else "未知时间"
+            mode_tag = "主动进攻" if rec.is_challenge else "被刺防守"
+            if rec.my_win is True:
+                res_tag = "胜" if rec.is_challenge else "守住"
+            elif rec.my_win is False:
+                res_tag = "负" if rec.is_challenge else "被破"
+            else:
+                res_tag = "未知"
+            cur_rank = rank_cache.get(rec.opp_viewer_id)
+            if cur_rank is None and rec.opp_viewer_id:
+                try:
+                    uinfo = (await client.get_profile(rec.opp_viewer_id)).user_info
+                    cur_rank = self.get_rank_from_user_info(uinfo)
+                except Exception:
+                    cur_rank = 0
+                rank_cache[rec.opp_viewer_id] = cur_rank
+            rank_str = (
+                f"现第{cur_rank}名/{self._rank_reach_hint(self_rank, cur_rank)}"
+                if cur_rank
+                else "现排名未知"
+            )
+            self._log(
+                f"{idx:02}. [{ts_str}] [{mode_tag}-{res_tag}] {rec.opp_name}({rec.opp_viewer_id}) | {rank_str}"
+            )
+
+    @staticmethod
+    def _history_item_is_challenge(h: Any) -> Optional[bool]:
+        val = getattr(h, "is_challenge", None)
+        if val is None:
+            return None
+        return bool(val)
+
+    @staticmethod
+    def _history_item_my_win(h: Any, h_detail: Any = None) -> Optional[bool]:
+        round_res = getattr(h_detail, "win_or_lose", None) if h_detail is not None else None
+        if not isinstance(round_res, list):
+            round_res = None
+        wol = getattr(h_detail, "win_or_lose", None) if (h_detail is not None and not isinstance(getattr(h_detail, "win_or_lose", None), list)) else getattr(h, "win_or_lose", None)
+        return is_my_win(
+            wol,
+            getattr(h, "win_number", None),
+            getattr(h, "lose_number", None),
+            round_res,
+        )
+
     async def _resolve_target_defend(self, client: pcrclient):
+        target_mode: str = self.target_mode()
         target_rank: int = self.target_rank()
         self_rank = await self.self_rank(client)
 
-        if target_rank > 0:
+        if target_mode == "history":
+            await self._log_recent_history_summary(client, self_rank)
+            return None
+
+        if target_rank > 0 and target_mode != "defense":
             target = await self.get_rank_info(client, target_rank)
             target_info = (await client.get_profile(target.viewer_id)).user_info
+            reach_hint = self._rank_reach_hint(self_rank, target_rank)
             self._log(f"目标：{target_info.user_name}({target.viewer_id})")
-            self._log(f"排名：{self_rank} -> {target_rank}({target_info.user_name})")
+            self._log(f"排名：{self_rank} -> {target_rank}({target_info.user_name}) [{reach_hint}]")
             defend = await self.get_defend_from_info(target)
+            # 顺手同步历史沉淀情报（不阻塞主流程）
+            await self._sync_history_to_intel(client)
+            return defend
+
+        # 记录类查询顺手同步情报库
+        await self._sync_history_to_intel(client)
+        historys = await self.get_arena_history(client)
+        if not historys:
+            raise AbortError("没有对战记录")
+
+        history = None
+        history_detail = None
+
+        if target_mode == "defense":
+            nth = max(1, abs(target_rank)) if target_rank != 0 else 1
+            def_losses: List[Tuple[int, Any, Any]] = []
+            def_all: List[Tuple[int, Any, Any]] = []
+            for i, h in enumerate(historys):
+                list_is_chal = self._history_item_is_challenge(h)
+                if list_is_chal is True:
+                    continue
+                if list_is_chal is False:
+                    # PJJC 列表自带 is_challenge 与胜负场数，可跳过无关 detail RPC
+                    list_win = self._history_item_my_win(h, None)
+                    def_all.append((i, h, None))
+                    if list_win is False:
+                        def_losses.append((i, h, None))
+                        if len(def_losses) >= nth:
+                            break
+                else:
+                    h_detail = await self.get_history_detail(h.log_id, client)
+                    if not h_detail.is_challenge:
+                        my_w = self._history_item_my_win(h, h_detail)
+                        def_all.append((i, h, h_detail))
+                        if my_w is False:
+                            def_losses.append((i, h, h_detail))
+                            if len(def_losses) >= nth:
+                                break
+
+            if len(def_losses) >= nth:
+                orig_idx, history, history_detail = def_losses[nth - 1]
+                self._log(f"查找第{orig_idx + 1}条记录（最近第{nth}条被刺防守失败）")
+            elif len(def_all) >= nth:
+                orig_idx, history, history_detail = def_all[nth - 1]
+                self._log(
+                    f"未找到第{nth}条防守失败记录，回退至第{orig_idx + 1}条记录（最近第{nth}条被刺防守-已守住）"
+                )
+            elif def_all:
+                raise AbortError(f"最近对战记录中仅找到 {len(def_all)} 条被刺防守记录，不足第 {nth} 条")
+            else:
+                raise AbortError("最近对战记录中没有被刺防守记录")
+
+            if history_detail is None:
+                history_detail = await self.get_history_detail(history.log_id, client)
         else:
-            historys = await self.get_arena_history(client)
-            if not historys:
-                raise AbortError("没有对战记录")
             rec_idx = -target_rank
             if rec_idx == 0:
-                history = None
-                history_detail = None
                 for i, h in enumerate(historys):
+                    list_is_chal = self._history_item_is_challenge(h)
+                    if list_is_chal is False:
+                        continue
                     h_detail = await self.get_history_detail(h.log_id, client)
                     if h_detail.is_challenge:
                         self._log(f"查找第{i + 1}条记录（最近主动挑战）")
@@ -896,21 +1047,30 @@ class _ArenaBackBase(Module):
                 history = historys[rec_idx - 1]
                 history_detail = await self.get_history_detail(history.log_id, client)
 
-            opp_user = history.opponent_user
-            target_info = (await client.get_profile(opp_user.viewer_id)).user_info
-            cur_rank = self.get_rank_from_user_info(target_info)
-            mode_tag = "主动进攻" if history_detail.is_challenge else "被刺防守"
-            self._log(
-                f"对手：{opp_user.user_name}({opp_user.viewer_id}) | "
-                f"{datetime.fromtimestamp(history.versus_time).strftime('%Y-%m-%d %H:%M:%S')} [{mode_tag}]"
-            )
-            self._log(f"排名：{self_rank} -> {cur_rank}({target_info.user_name})")
+        opp_user = history.opponent_user
+        target_info = (await client.get_profile(opp_user.viewer_id)).user_info
+        cur_rank = self.get_rank_from_user_info(target_info)
+        my_w = self._history_item_my_win(history, history_detail)
+        time_str = datetime.fromtimestamp(history.versus_time).strftime("%Y-%m-%d %H:%M:%S")
+        if history_detail.is_challenge:
+            mode_tag = "主动进攻-胜" if my_w is True else ("主动进攻-负" if my_w is False else "主动进攻")
+        else:
+            mode_tag = "被刺防守-已守住" if my_w is True else ("被刺防守-被破" if my_w is False else "被刺防守")
+        reach_hint = self._rank_reach_hint(self_rank, cur_rank)
+        self._log(f"对手：{opp_user.user_name}({opp_user.viewer_id}) | {time_str} [{mode_tag}]")
+        self._log(f"排名：{self_rank} -> {cur_rank}({target_info.user_name}) [{reach_hint}]")
 
-            if history_detail.is_challenge:
-                defend = await self.get_defend_from_history_detail(history_detail)
-            else:
+        if history_detail.is_challenge:
+            defend = await self.get_defend_from_history_detail(history_detail)
+        else:
+            try:
                 target = await self.get_opponent_info(client, opp_user.viewer_id)
                 defend = await self.get_defend_from_info(target)
+            except AbortError as exc:
+                raise AbortError(
+                    f"目标对手 {opp_user.user_name}({opp_user.viewer_id}) 当前第 {cur_rank} 名"
+                    f"（战报 {time_str} [{mode_tag}]）：{exc}"
+                ) from exc
 
         return defend
 
@@ -923,10 +1083,12 @@ class _ArenaBackBase(Module):
 
 @description(
     "基于本机 MZQ 实时模拟的 JJC 回刺查询与自动配队。\n"
-    "对手排名：0=最近一条主动挑战记录；<0=对战记录第|n|条（-1最新）；>0=排行榜第n名。"
+    "对手排名：0=最近一条主动挑战记录；<0=对战记录第|n|条（-1最新）；>0=排行榜第n名。\n"
+    "指令额外支持：防守/被刺 [第N条]（精准定位被刺防守失败对手）、战报（只读查看近期攻防摘要）。"
 )
 @name("jjc回刺查询")
 @default(True)
+@singlechoice("jjc_back_target_mode", "目标筛选模式", "auto", ["auto", "defense", "history"])
 @booltype("jjc_back_extra_verify", "Top3高置信加赛(5轮)", False)
 @booltype("jjc_back_auto_star5", "自动恢复5★", True)
 @booltype("jjc_back_auto_set_deck", "自动设置进攻队", True)
@@ -934,6 +1096,12 @@ class _ArenaBackBase(Module):
 @inttype("opponent_jjc_attack_team_id", "选用第几套方案", 1, list(range(1, 10)))
 @inttype("opponent_jjc_rank", "对手排名(<=0查记录)", -1, list(range(-20, 101)))
 class jjc_back(_ArenaBackBase):
+    def arena_type(self) -> str:
+        return "jjc"
+
+    def target_mode(self) -> str:
+        return str(self.get_config("jjc_back_target_mode") or "auto")
+
     def target_rank(self) -> int:
         return int(self.get_config("opponent_jjc_rank"))
 
@@ -991,6 +1159,8 @@ class jjc_back(_ArenaBackBase):
             else None
         )
         defend = await self._resolve_target_defend(client)
+        if defend is None:
+            return
         defend_str = f"防守方：【{_format_unit_names(defend)}】"
 
         ranked, note = await _solve_single_defense(
@@ -1029,10 +1199,12 @@ class jjc_back(_ArenaBackBase):
 @description(
     "基于本机 MZQ 实时模拟的 PJJC 三层渐进无冲突回刺查询与自动配队：\n"
     "1) 全量缓存无冲突组合；2) 冲突避让 Roster 掩码补召回（优先 3-0 真解）；3) 仍无 3 队解时自动降级为三局两胜弃一队。\n"
-    "对手排名：0=最近一条主动挑战记录；<0=对战记录第|n|条（-1最新）；>0=排行榜第n名。"
+    "对手排名：0=最近一条主动挑战记录；<0=对战记录第|n|条（-1最新）；>0=排行榜第n名。\n"
+    "指令额外支持：防守/被刺 [第N条]（精准定位被刺防守失败对手）、战报（只读查看近期攻防摘要）。"
 )
 @name("pjjc回刺查询")
 @default(True)
+@singlechoice("pjjc_back_target_mode", "目标筛选模式", "auto", ["auto", "defense", "history"])
 @booltype("pjjc_back_allow_drop_one", "3队无解时自动降级弃一队", True)
 @booltype("pjjc_back_conflict_recall", "冲突时排除角色补召回(优先3-0)", True)
 @inttype("pjjc_back_drop_slot", "强制弃队(0自动/1-3指定弃队)", 0, [0, 1, 2, 3])
@@ -1043,6 +1215,12 @@ class jjc_back(_ArenaBackBase):
 @inttype("opponent_pjjc_attack_team_id", "选用第几套3队方案", 1, list(range(1, 10)))
 @inttype("opponent_pjjc_rank", "对手排名(<=0查记录)", -1, list(range(-20, 101)))
 class pjjc_back(_ArenaBackBase):
+    def arena_type(self) -> str:
+        return "pjjc"
+
+    def target_mode(self) -> str:
+        return str(self.get_config("pjjc_back_target_mode") or "auto")
+
     def target_rank(self) -> int:
         return int(self.get_config("opponent_pjjc_rank"))
 
@@ -1119,8 +1297,20 @@ class pjjc_back(_ArenaBackBase):
                             slots[i] = cached[i]
                     self._log("已从本地缓存补全对手 PJJC 隐藏防守阵容")
 
+        if sum(1 for s in slots if s is not None) < 3 and getattr(info, "viewer_id", None):
+            intel_slots, _ = intel_store.get_opponent_latest_defenses(
+                "pjjc", viewer_id=int(info.viewer_id), days=14
+            )
+            filled_any = False
+            for i in range(3):
+                if slots[i] is None and intel_slots[i]:
+                    slots[i] = intel_slots[i]
+                    filled_any = True
+            if filled_any:
+                self._log("已从历史情报库补全对手 PJJC 隐藏防守阵容")
+
         if not any(slots):
-            raise AbortError("对手防守全部隐藏且无本地缓存，请先通过交战记录查询或试探进攻一次")
+            raise AbortError("对手防守全部隐藏且无本地缓存/历史情报，请先通过主动交战记录或 #pjjc盲攻 探路")
         return slots
 
     async def get_defend_from_history_detail(self, history_detail: GrandArenaHistoryDetailInfo) -> List[Optional[List[int]]]:
@@ -1143,6 +1333,8 @@ class pjjc_back(_ArenaBackBase):
             else None
         )
         defend_slots = await self._resolve_target_defend(client)
+        if defend_slots is None:
+            return
 
         defend_lines = ["防守方："]
         visible_indices: List[int] = []
@@ -1599,6 +1791,12 @@ class _ArenaInfoBase(Module):
     def use_cache(self) -> bool:
         raise NotImplementedError
 
+    def arena_type(self) -> str:
+        raise NotImplementedError
+
+    def extract_visible_defenses(self, info: Any) -> List[Optional[List[int]]]:
+        return []
+
     async def get_rank_info(self, client: pcrclient, num: int, page: int):
         raise NotImplementedError
 
@@ -1612,6 +1810,7 @@ class _ArenaInfoBase(Module):
 
     async def do_task(self, client: pcrclient):
         self._log(f"时间：{db.format_time(apiclient.datetime)}")
+        snapshot_entries: List[Tuple[int, int, str, List[Optional[List[int]]]]] = []
         for page in range(1, 4):
             ranking = await self.get_rank_info(client, 20, page)
             for info in ranking:
@@ -1621,6 +1820,14 @@ class _ArenaInfoBase(Module):
                 you = " <--- 你" if info.viewer_id == client.data.uid else ""
                 fav = db.get_unit_name(info.favorite_unit.id) if getattr(info, "favorite_unit", None) else "?"
                 self._log(f"{info.rank:02}: ({info.viewer_id}){uname}-{fav}{you}")
+                slots = self.extract_visible_defenses(info)
+                if any(slots):
+                    snapshot_entries.append((int(info.rank), int(info.viewer_id), str(uname), slots))
+        if snapshot_entries:
+            try:
+                intel_store.record_rank_defenses(self.arena_type(), snapshot_entries)
+            except Exception:
+                pass
 
 
 @booltype("jjc_info_cache", "使用本地缓存昵称(防高频)", True)
@@ -1631,6 +1838,13 @@ class jjc_info(_ArenaInfoBase):
     @property
     def use_cache(self) -> bool:
         return bool(self.get_config("jjc_info_cache"))
+
+    def arena_type(self) -> str:
+        return "jjc"
+
+    def extract_visible_defenses(self, info: RankingSearchOpponent) -> List[Optional[List[int]]]:
+        team = extract_jjc_deck(getattr(info, "arena_deck", None))
+        return [team] if len(team) == 5 else []
 
     async def get_rank_info(self, client: pcrclient, num: int, page: int) -> List[RankingSearchOpponent]:
         return (await client.arena_rank(num, page)).ranking
@@ -1644,6 +1858,12 @@ class pjjc_info(_ArenaInfoBase):
     @property
     def use_cache(self) -> bool:
         return bool(self.get_config("pjjc_info_cache"))
+
+    def arena_type(self) -> str:
+        return "pjjc"
+
+    def extract_visible_defenses(self, info: GrandArenaSearchOpponent) -> List[Optional[List[int]]]:
+        return extract_pjjc_deck_slots(getattr(info, "grand_arena_deck", None))
 
     async def get_rank_info(self, client: pcrclient, num: int, page: int) -> List[GrandArenaSearchOpponent]:
         return (await client.grand_arena_rank(num, page)).ranking
